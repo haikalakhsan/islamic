@@ -45,4 +45,4 @@ hifz-backup-*.json
 .DS_Store
 Thumbs.db
 *.swp
-*.swo
+*.swo"node_modules/" 
