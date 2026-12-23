@@ -46,3 +46,4 @@ hifz-backup-*.json
 Thumbs.db
 *.swp
 *.swo"node_modules/" 
+"node_modules/" 
