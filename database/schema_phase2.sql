@@ -21,6 +21,8 @@ CREATE TABLE user_preferences (
   prayer_adjustments_json JSON NULL,
   adhan_enabled_prayers_json JSON NULL,
   adhan_sound ENUM('default', 'adhan_short', 'silent_vibrate') DEFAULT 'default',
+  theme ENUM('light', 'sepia', 'dark') DEFAULT 'light',
+  arabic_font_scale DECIMAL(3, 2) DEFAULT 1.00,
   hifz_scope_json JSON NULL,
   daily_new_limit INT DEFAULT 5,
   daily_target_questions INT DEFAULT 5,
@@ -75,4 +77,40 @@ CREATE TABLE mutasyabihat_pairs (
   similarity_note VARCHAR(255) NULL,
   verified_by VARCHAR(100) NULL,
   INDEX idx_source (source_verse_key)
+);
+
+-- Tabel Baru Fase 2: Katalog Kitab Cloud & Sinkronisasi Anotasi (Bookmark/Highlight)
+CREATE TABLE books (
+  book_id VARCHAR(100) PRIMARY KEY,
+  title VARCHAR(255) NOT NULL,
+  author VARCHAR(255) NOT NULL,
+  category ENUM('fiqih', 'hadits', 'aqidah', 'tafsir', 'tasawuf') NOT NULL,
+  description TEXT NULL,
+  cover_color VARCHAR(20) DEFAULT '#047857',
+  total_pages INT DEFAULT 0,
+  source_label VARCHAR(255) NULL,
+  content_json_url VARCHAR(500) NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_category (category)
+);
+
+CREATE TABLE user_annotations (
+  id VARCHAR(191) PRIMARY KEY,
+  user_id CHAR(36) NOT NULL,
+  annotation_type ENUM('bookmark', 'highlight') NOT NULL,
+  target_type ENUM('quran', 'book') NOT NULL,
+  target_id VARCHAR(150) NOT NULL,
+  color ENUM('yellow', 'green', 'blue', 'pink') NULL,
+  title VARCHAR(255) NULL,
+  excerpt TEXT NULL,
+  page_number INT NOT NULL,
+  surah_number INT NULL,
+  book_id VARCHAR(100) NULL,
+  is_deleted BOOLEAN DEFAULT FALSE,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  server_updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_user_sync (user_id, server_updated_at),
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );

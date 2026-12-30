@@ -1,3 +1,6 @@
+import type { Verse } from './quran';
+import type { AiProvider, Bookmark, Highlight, ReaderTheme } from './library';
+
 export type HifzStatus = 'new' | 'learning' | 'review' | 'weak';
 export type QuizMode = 'mcq' | 'ordering' | 'cloze' | 'audio';
 export type PrayerName = 'fajr' | 'sunrise' | 'dhuhr' | 'asr' | 'maghrib' | 'isha';
@@ -79,6 +82,11 @@ export interface UserPreferences {
   is_pause_mode: boolean;
   active_pause_session_id: string | null;
   pause_started_date: string | null;
+  theme: ReaderTheme;
+  arabic_font_scale: number;
+  ai_provider: AiProvider;
+  ai_api_key: string | null; // Dikecualikan (null) saat ekspor JSON
+  onboarding_completed: boolean;
 }
 
 export interface PreferenceRow {
@@ -92,17 +100,19 @@ export interface MetaRow {
 }
 
 export interface BackupPayload {
-  schema_version: number;
+  schema_version: number; // v3
   exported_at: string;
   preferences: UserPreferences;
   hifz_progress: HifzProgress[];
   quiz_logs: QuizLog[];
+  bookmarks?: Bookmark[];
+  highlights?: Highlight[];
 }
 
 export interface QuizQuestion {
-  targetVerse: import('./quran').Verse;
-  promptVerses: import('./quran').Verse[];
+  targetVerse: Verse;
+  promptVerses: Verse[];
   promptHeader: string | null; // contoh: "Awal surat An-Naba' ..."
-  options: import('./quran').Verse[];
+  options: Verse[];
   correctVerseKey: string;
 }
