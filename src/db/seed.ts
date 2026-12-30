@@ -1,6 +1,7 @@
 import { db } from './schema';
 import type { UserPreferences } from '../types/srs';
 import type { Surah, Verse, City } from '../types/quran';
+import type { Book, BookContent } from '../types/library';
 import { normalizeArabic } from '../utils/arabic';
 
 export const DEFAULT_PREFERENCES: UserPreferences = {
@@ -29,6 +30,11 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   is_pause_mode: false,
   active_pause_session_id: null,
   pause_started_date: null,
+  theme: 'light',
+  arabic_font_scale: 1,
+  ai_provider: null,
+  ai_api_key: null,
+  onboarding_completed: false,
 };
 
 const SAMPLE_CITIES: City[] = [
@@ -53,10 +59,86 @@ const RAW_SAMPLE_VERSES: Omit<Verse, 'text_normalized' | 'word_count'>[] = [
   { verse_key: '78:5', surah_number: 78, ayah_number: 5, juz_number: 30, page_number: 582, text_uthmani: 'ثُمَّ كَلَّا سَيَعْلَمُونَ', translation_id: 'sekali lagi tidak! Kelak mereka akan mengetahui.', audio_url_path: '078005.mp3' },
 ];
 
+const SAMPLE_BOOKS: Book[] = [
+  {
+    book_id: 'arbain-nawawi',
+    title: "Al-Arba'in An-Nawawiyah",
+    author: 'Imam Yahya bin Syaraf An-Nawawi',
+    category: 'hadits',
+    description: 'Kumpulan hadits pokok ajaran Islam tentang niat, iman, dan akhlak.',
+    cover_color: '#0369a1',
+    total_pages: 2,
+    is_downloaded: 1,
+    source_label: 'Sampel Awal (Domain Publik)',
+    last_opened_at: null,
+  },
+  {
+    book_id: 'ihya-ulumiddin',
+    title: "Ihya' Ulumiddin",
+    author: 'Imam Abu Hamid Al-Ghazali',
+    category: 'tasawuf',
+    description: 'Karya klasik tentang penyucian jiwa, ibadah, dan mengingat kematian.',
+    cover_color: '#0f766e',
+    total_pages: 2,
+    is_downloaded: 1,
+    source_label: 'Sampel Awal (Domain Publik)',
+    last_opened_at: null,
+  },
+  {
+    book_id: 'fathul-qarib',
+    title: 'Fathul Qarib Al-Mujib',
+    author: 'Ibnu Qasim Al-Ghazi',
+    category: 'fiqih',
+    description: "Ringkasan fiqih mazhab Syafi'i mencakup thaharah, sholat, hingga muamalah.",
+    cover_color: '#047857',
+    total_pages: 1,
+    is_downloaded: 0,
+    source_label: 'Sampel Awal (Domain Publik)',
+    last_opened_at: null,
+  },
+];
+
+const RAW_SAMPLE_BOOK_CONTENTS: Omit<BookContent, 'id' | 'text_normalized'>[] = [
+  {
+    book_id: 'arbain-nawawi',
+    page_number: 1,
+    chapter_title: 'Hadits 1: Niat',
+    text_arabic: 'إِنَّمَا الأَعْمَالُ بِالنِّيَّاتِ وَإِنَّمَا لِكُلِّ امْرِئٍ مَا نَوَى',
+    translation_id: 'Sesungguhnya setiap amal tergantung pada niatnya, dan setiap orang akan mendapatkan sesuai apa yang ia niatkan.',
+  },
+  {
+    book_id: 'arbain-nawawi',
+    page_number: 2,
+    chapter_title: 'Hadits 2: Iman, Islam & Ihsan',
+    text_arabic: 'أَنْ تَعْبُدَ اللَّهَ كَأَنَّكَ تَرَاهُ فَإِنْ لَمْ تَكُنْ تَرَاهُ فَإِنَّهُ يَرَاكَ',
+    translation_id: 'Ihsan adalah engkau beribadah kepada Allah seakan-akan melihat-Nya; jika engkau tidak melihat-Nya, maka sesungguhnya Dia melihatmu.',
+  },
+  {
+    book_id: 'ihya-ulumiddin',
+    page_number: 1,
+    chapter_title: 'Kitab Dzikrul Maut: Mengingat Kematian',
+    text_arabic: 'اعْلَمْ أَنَّ الْمَوْتَ مَهْبِطٌ عَظِيمٌ وَأَنَّ الْإِنْسَانَ غَافِلٌ عَنْهُ',
+    translation_id: 'Ketahuilah bahwa kematian adalah peristiwa besar, sementara banyak manusia lalai mengingatnya; mengingat kematian melembutkan hati dan memperbaiki amal.',
+  },
+  {
+    book_id: 'ihya-ulumiddin',
+    page_number: 2,
+    chapter_title: 'Kitab Dzikrul Maut: Persiapan Amal',
+    text_arabic: 'فَمَنْ أَكْثَرَ مِنْ ذِكْرِ الْمَوْتِ أُكْرِمَ بِثَلَاثَةِ أَشْيَاءَ',
+    translation_id: 'Barang siapa banyak mengingat kematian, ia akan dimuliakan dengan segera bertaubat, hati yang qanaah (merasa cukup), dan semangat beribadah.',
+  },
+];
+
 export async function ensureDatabaseSeeded(): Promise<void> {
   const prefRow = await db.preferences.get('user_preferences');
   if (!prefRow) {
     await db.preferences.put({ key: 'user_preferences', value: DEFAULT_PREFERENCES });
+  } else {
+    const merged: UserPreferences = {
+      ...DEFAULT_PREFERENCES,
+      ...(prefRow.value as Partial<UserPreferences>),
+    };
+    await db.preferences.put({ key: 'user_preferences', value: merged });
   }
 
   const cityCount = await db.cities.count();
@@ -100,6 +182,38 @@ export async function ensureDatabaseSeeded(): Promise<void> {
         word_count: v.text_uthmani.trim().split(/\s+/).length,
       }));
       await db.verses.bulkPut(verses);
+    }
+  }
+
+  const bookCount = await db.books.count();
+  if (bookCount === 0) {
+    try {
+      const [bRes, cRes] = await Promise.all([
+        fetch('/data/books.json'),
+        fetch('/data/book_contents.json'),
+      ]);
+      if (bRes.ok && cRes.ok) {
+        const books = (await bRes.json()) as Book[];
+        const contents = (await cRes.json()) as BookContent[];
+        await db.books.bulkPut(books);
+        await db.book_contents.bulkAdd(contents);
+      } else {
+        await db.books.bulkPut(SAMPLE_BOOKS);
+        await db.book_contents.bulkAdd(
+          RAW_SAMPLE_BOOK_CONTENTS.map((c) => ({
+            ...c,
+            text_normalized: normalizeArabic(c.text_arabic),
+          }))
+        );
+      }
+    } catch {
+      await db.books.bulkPut(SAMPLE_BOOKS);
+      await db.book_contents.bulkAdd(
+        RAW_SAMPLE_BOOK_CONTENTS.map((c) => ({
+          ...c,
+          text_normalized: normalizeArabic(c.text_arabic),
+        }))
+      );
     }
   }
 }

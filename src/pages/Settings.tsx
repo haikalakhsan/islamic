@@ -1,6 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks';
-import { Download, Upload, AlertTriangle } from 'lucide-react';
+import { AlertTriangle, Database, Download, KeyRound, Palette, Upload } from 'lucide-react';
 import { db } from '../db';
+import type { AiProvider, ReaderTheme } from '../types/library';
 import type { UserPreferences } from '../types/srs';
 import { exportBackupJson, importBackupJson } from '../services/backup';
 import { isNativePlatform } from '../services/alarm';
@@ -8,9 +9,10 @@ import { isNativePlatform } from '../services/alarm';
 interface SettingsProps {
   prefs: UserPreferences;
   onUpdatePrefs: (next: UserPreferences, rebuildPrayer?: boolean) => Promise<void>;
+  onOpenAdmin: () => void;
 }
 
-export function Settings({ prefs, onUpdatePrefs }: SettingsProps) {
+export function Settings({ prefs, onUpdatePrefs, onOpenAdmin }: SettingsProps) {
   const cities = useLiveQuery(() => db.cities.orderBy('name').toArray(), []) ?? [];
 
   const handleCityChange = async (cityId: string) => {
@@ -73,8 +75,82 @@ export function Settings({ prefs, onUpdatePrefs }: SettingsProps) {
         </p>
       </div>
 
+      {/* Tema Baca & Zoom Font Default */}
+      <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4">
+        <h2 className="flex items-center gap-1.5 text-sm font-semibold text-slate-800">
+          <Palette className="h-4 w-4 text-emerald-600" />
+          Tema Baca Default
+        </h2>
+        <div className="grid grid-cols-3 gap-2">
+          {(['light', 'sepia', 'dark'] as ReaderTheme[]).map((t) => (
+            <button
+              key={t}
+              onClick={() => void onUpdatePrefs({ ...prefs, theme: t })}
+              className={`rounded-xl border py-2 text-xs font-semibold capitalize ${
+                prefs.theme === t
+                  ? 'border-emerald-700 bg-emerald-700 text-white'
+                  : 'border-slate-300 bg-slate-50 text-slate-700'
+              }`}
+            >
+              {t === 'light' ? 'Terang' : t === 'sepia' ? 'Sepia' : 'Gelap'}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center justify-between text-xs text-slate-600">
+          <span>Ukuran Font Arab</span>
+          <span className="font-semibold">{Math.round(prefs.arabic_font_scale * 100)}%</span>
+        </div>
+        <input
+          type="range"
+          min={0.8}
+          max={1.6}
+          step={0.1}
+          value={prefs.arabic_font_scale}
+          onChange={(e) =>
+            void onUpdatePrefs({ ...prefs, arabic_font_scale: Number(e.target.value) })
+          }
+          className="w-full accent-emerald-700"
+        />
+      </div>
+
+      {/* AI API Key BYOK Free Tier */}
+      <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-white p-4">
+        <h2 className="flex items-center gap-1.5 text-sm font-semibold text-slate-800">
+          <KeyRound className="h-4 w-4 text-emerald-600" />
+          AI API Key (Tanya Kitab — BYOK Free Tier)
+        </h2>
+        <select
+          value={prefs.ai_provider ?? ''}
+          onChange={(e) => {
+            const val = e.target.value;
+            const nextProvider: AiProvider = val === 'gemini' || val === 'groq' ? val : null;
+            void onUpdatePrefs({ ...prefs, ai_provider: nextProvider });
+          }}
+          className="w-full rounded-xl border border-slate-300 p-2.5 text-sm"
+        >
+          <option value="">Nonaktif</option>
+          <option value="gemini">Google Gemini (gemini-3.5-flash-lite)</option>
+          <option value="groq">Groq (openai/gpt-oss-120b)</option>
+        </select>
+        <input
+          type="password"
+          value={prefs.ai_api_key ?? ''}
+          onChange={(e) =>
+            void onUpdatePrefs({ ...prefs, ai_api_key: e.target.value || null })
+          }
+          placeholder="Tempel API Key lokal Anda..."
+          className="w-full rounded-xl border border-slate-300 p-2.5 text-sm"
+        />
+        <p className="text-[11px] text-slate-500">
+          Disimpan hanya di IndexedDB perangkat dan otomatis dikosongkan (null) saat ekspor cadangan JSON.
+        </p>
+      </div>
+
       <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4">
         <h2 className="text-sm font-semibold text-slate-800">Cadangan Data Lokal (JSON)</h2>
+        <p className="text-[11px] text-slate-500">
+          Mencakup preferensi, progres hafalan, log kuis, bookmark, dan highlight.
+        </p>
         <div className="grid grid-cols-2 gap-2">
           <button
             onClick={() => void exportBackupJson(prefs)}
@@ -90,6 +166,14 @@ export function Settings({ prefs, onUpdatePrefs }: SettingsProps) {
           </label>
         </div>
       </div>
+
+      <button
+        onClick={onOpenAdmin}
+        className="flex w-full items-center justify-center gap-2 rounded-2xl border border-slate-300 bg-slate-900 py-3 text-xs font-semibold text-white"
+      >
+        <Database className="h-4 w-4" />
+        Buka /admin (Importer Kitab Lokal)
+      </button>
     </div>
   );
 }
