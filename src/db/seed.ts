@@ -2,7 +2,7 @@ import { db } from './schema';
 import type { UserPreferences } from '../types/srs';
 import type { Surah, Verse, City } from '../types/quran';
 import type { Book, BookContent } from '../types/library';
-import { normalizeArabic } from '../utils/arabic';
+import { normalizeArabic, verifySha256 } from '../utils/arabic';
 
 export const DEFAULT_PREFERENCES: UserPreferences = {
   calc_method: 'KEMENAG_RI',
@@ -129,84 +129,147 @@ const RAW_SAMPLE_BOOK_CONTENTS: Omit<BookContent, 'id' | 'text_normalized'>[] = 
   },
 ];
 
+async function loadChecksumsManifest(): Promise<Record<string, string> | null> {
+  try {
+    const res = await fetch('/data/checksums.json');
+    if (!res.ok) return null;
+    const raw: unknown = await res.json();
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+
+    const map: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'string') {
+        map[k] = v;
+      }
+    }
+    return map;
+  } catch {
+    return null;
+  }
+}
+
+function findExpectedChecksum(
+  checksums: Record<string, string> | null,
+  url: string
+): string | null {
+  if (!checksums) return null;
+  const noLeadingSlash = url.replace(/^\/+/, '');
+  const baseName = url.split('/').pop() ?? url;
+  return checksums[url] ?? checksums[noLeadingSlash] ?? checksums[baseName] ?? null;
+}
+
+async function fetchVerifiedJson<T>(
+  url: string,
+  checksums: Record<string, string> | null
+): Promise<T | null> {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+
+    const buffer = await res.arrayBuffer();
+    const expectedHash = findExpectedChecksum(checksums, url);
+    if (expectedHash) {
+      const valid = await verifySha256(buffer, expectedHash);
+      if (!valid) {
+        console.warn(`Checksum SHA-256 tidak cocok untuk ${url}; dataset dilewati.`);
+        return null;
+      }
+    }
+
+    const decoded = new TextDecoder('utf-8').decode(buffer);
+    return JSON.parse(decoded) as T;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeBookContents(bookId: string, rows: Partial<BookContent>[]): BookContent[] {
+  return rows
+    .filter((row): row is Partial<BookContent> & { text_arabic: string } => typeof row.text_arabic === 'string')
+    .map((row, idx) => ({
+      book_id: row.book_id ?? bookId,
+      page_number: typeof row.page_number === 'number' && row.page_number > 0 ? row.page_number : idx + 1,
+      chapter_title: row.chapter_title ?? `Bagian ${idx + 1}`,
+      text_arabic: row.text_arabic,
+      text_normalized:
+        typeof row.text_normalized === 'string' && row.text_normalized.trim().length > 0
+          ? row.text_normalized
+          : normalizeArabic(row.text_arabic),
+      translation_id: row.translation_id ?? '',
+    }));
+}
+
+function buildSampleVerses(): Verse[] {
+  return RAW_SAMPLE_VERSES.map((v) => ({
+    ...v,
+    text_normalized: normalizeArabic(v.text_uthmani),
+    word_count: v.text_uthmani.trim().split(/\s+/).length,
+  }));
+}
+
 export async function ensureDatabaseSeeded(): Promise<void> {
   const prefRow = await db.preferences.get('user_preferences');
   if (!prefRow) {
     await db.preferences.put({ key: 'user_preferences', value: DEFAULT_PREFERENCES });
   } else {
+    const existing = prefRow.value as Partial<UserPreferences>;
     const merged: UserPreferences = {
       ...DEFAULT_PREFERENCES,
-      ...(prefRow.value as Partial<UserPreferences>),
+      ...existing,
+      prayer_adjustments: {
+        ...DEFAULT_PREFERENCES.prayer_adjustments,
+        ...(existing.prayer_adjustments ?? {}),
+      },
     };
     await db.preferences.put({ key: 'user_preferences', value: merged });
   }
 
+  const checksums = await loadChecksumsManifest();
+
   const cityCount = await db.cities.count();
   if (cityCount === 0) {
-    try {
-      const res = await fetch('/data/cities.json');
-      if (res.ok) {
-        const cities = (await res.json()) as City[];
-        await db.cities.bulkPut(cities);
-      } else {
-        await db.cities.bulkPut(SAMPLE_CITIES);
-      }
-    } catch {
-      await db.cities.bulkPut(SAMPLE_CITIES);
-    }
+    const cities = await fetchVerifiedJson<City[]>('/data/cities.json', checksums);
+    await db.cities.bulkPut(cities && cities.length > 0 ? cities : SAMPLE_CITIES);
   }
 
   const surahCount = await db.surahs.count();
   if (surahCount === 0) {
-    try {
-      const [sRes, vRes] = await Promise.all([fetch('/data/surahs.json'), fetch('/data/verses.json')]);
-      if (sRes.ok && vRes.ok) {
-        const surahs = (await sRes.json()) as Surah[];
-        const verses = (await vRes.json()) as Verse[];
-        await db.surahs.bulkPut(surahs);
-        await db.verses.bulkPut(verses);
-      } else {
-        await db.surahs.bulkPut(SAMPLE_SURAHS);
-        const verses: Verse[] = RAW_SAMPLE_VERSES.map((v) => ({
-          ...v,
-          text_normalized: normalizeArabic(v.text_uthmani),
-          word_count: v.text_uthmani.trim().split(/\s+/).length,
-        }));
-        await db.verses.bulkPut(verses);
-      }
-    } catch {
-      await db.surahs.bulkPut(SAMPLE_SURAHS);
-      const verses: Verse[] = RAW_SAMPLE_VERSES.map((v) => ({
-        ...v,
-        text_normalized: normalizeArabic(v.text_uthmani),
-        word_count: v.text_uthmani.trim().split(/\s+/).length,
-      }));
+    const [surahs, verses] = await Promise.all([
+      fetchVerifiedJson<Surah[]>('/data/surahs.json', checksums),
+      fetchVerifiedJson<Verse[]>('/data/verses.json', checksums),
+    ]);
+
+    if (surahs && surahs.length > 0 && verses && verses.length > 0) {
+      await db.surahs.bulkPut(surahs);
       await db.verses.bulkPut(verses);
+    } else {
+      await db.surahs.bulkPut(SAMPLE_SURAHS);
+      await db.verses.bulkPut(buildSampleVerses());
     }
   }
 
   const bookCount = await db.books.count();
   if (bookCount === 0) {
-    try {
-      const [bRes, cRes] = await Promise.all([
-        fetch('/data/books.json'),
-        fetch('/data/book_contents.json'),
-      ]);
-      if (bRes.ok && cRes.ok) {
-        const books = (await bRes.json()) as Book[];
-        const contents = (await cRes.json()) as BookContent[];
-        await db.books.bulkPut(books);
-        await db.book_contents.bulkAdd(contents);
-      } else {
-        await db.books.bulkPut(SAMPLE_BOOKS);
-        await db.book_contents.bulkAdd(
-          RAW_SAMPLE_BOOK_CONTENTS.map((c) => ({
-            ...c,
-            text_normalized: normalizeArabic(c.text_arabic),
-          }))
+    const catalog = await fetchVerifiedJson<Book[]>('/data/books.json', checksums);
+    if (catalog && catalog.length > 0) {
+      await db.books.bulkPut(catalog);
+
+      for (const book of catalog) {
+        if (book.is_downloaded !== 1) continue;
+        const existingRows = await db.book_contents.where('book_id').equals(book.book_id).count();
+        if (existingRows > 0) continue;
+
+        const bookRows = await fetchVerifiedJson<Partial<BookContent>[]>(
+          `/data/books/${book.book_id}.json`,
+          checksums
         );
+        if (bookRows && bookRows.length > 0) {
+          await db.book_contents.bulkAdd(normalizeBookContents(book.book_id, bookRows));
+        } else {
+          await db.books.update(book.book_id, { is_downloaded: 0 });
+        }
       }
-    } catch {
+    } else {
       await db.books.bulkPut(SAMPLE_BOOKS);
       await db.book_contents.bulkAdd(
         RAW_SAMPLE_BOOK_CONTENTS.map((c) => ({

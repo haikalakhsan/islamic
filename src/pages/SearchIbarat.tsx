@@ -1,6 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { ArrowLeft, ExternalLink, Search, Share2, Sparkles } from 'lucide-react';
+import {
+  ArrowLeft,
+  ExternalLink,
+  Loader2,
+  MessageCircle,
+  Search,
+  Share2,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { db } from '../db';
 import type { SearchResultItem } from '../types/library';
 import { searchIbarat } from '../services/searchEngine';
@@ -13,6 +22,16 @@ interface SearchIbaratProps {
   onOpenAskAI: (query: string) => void;
 }
 
+function openWhatsAppShare(item: SearchResultItem): void {
+  const text = [
+    item.text_arabic,
+    '',
+    `"${item.translation_id}"`,
+    `— ${item.title} (${item.subtitle})`,
+  ].join('\n');
+  window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
+}
+
 export function SearchIbarat({
   initialQuery = '',
   onBack,
@@ -23,37 +42,88 @@ export function SearchIbarat({
   const [scope, setScope] = useState('all');
   const [results, setResults] = useState<SearchResultItem[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
+  const [isSearching, setIsSearching] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sharingId, setSharingId] = useState<string | null>(null);
+
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const lastInitialRef = useRef<string | null>(null);
 
   const books = useLiveQuery(() => db.books.where('is_downloaded').equals(1).toArray(), []) ?? [];
   const history =
-    useLiveQuery(() => db.search_history.orderBy('searched_at').reverse().limit(6).toArray(), []) ?? [];
+    useLiveQuery(() => db.search_history.orderBy('searched_at').reverse().limit(6).toArray(), []) ??
+    [];
 
-  const runSearch = useCallback(
-    async (text: string, targetScope: string) => {
-      if (!text.trim()) return;
-      const list = await searchIbarat(text, targetScope, true);
+  const runSearch = useCallback(async (text: string, targetScope: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setIsSearching(true);
+    setErrorMsg(null);
+    try {
+      const list = await searchIbarat(trimmed, targetScope, true);
       setResults(list);
       setHasSearched(true);
-    },
-    []
-  );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menjalankan pencarian offline.');
+    } finally {
+      setIsSearching(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (initialQuery.trim()) {
-      void runSearch(initialQuery, scope);
+    const trimmed = initialQuery.trim();
+    if (!trimmed || lastInitialRef.current === trimmed) return;
+    lastInitialRef.current = trimmed;
+    setQuery(trimmed);
+    void runSearch(trimmed, scopeRef.current);
+  }, [initialQuery, runSearch]);
+
+  const handleScopeChange = (nextScope: string) => {
+    setScope(nextScope);
+    if (hasSearched && query.trim()) {
+      void runSearch(query, nextScope);
     }
-  }, [initialQuery, runSearch, scope]);
+  };
+
+  const handleClear = () => {
+    setQuery('');
+    setResults([]);
+    setHasSearched(false);
+    setErrorMsg(null);
+  };
+
+  const handleShareCard = async (item: SearchResultItem) => {
+    setSharingId(item.id);
+    setErrorMsg(null);
+    try {
+      await shareQuoteCard({
+        title: item.title,
+        subtitle: item.subtitle,
+        textArabic: item.text_arabic,
+        translation: item.translation_id,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal membuat kartu gambar ibarat.');
+    } finally {
+      setSharingId(null);
+    }
+  };
 
   return (
     <div className="space-y-4 p-4 pb-24">
       <div className="flex items-center justify-between gap-2">
-        <button onClick={onBack} className="rounded-xl border border-slate-300 bg-white p-2">
+        <button
+          onClick={onBack}
+          aria-label="Kembali"
+          className="rounded-xl border border-slate-300 bg-white p-2"
+        >
           <ArrowLeft className="h-4 w-4" />
         </button>
         <h1 className="flex-1 text-base font-bold text-slate-900">Cari Ibarat (Offline)</h1>
         <button
           onClick={() => onOpenAskAI(query)}
-          className="flex items-center gap-1 rounded-xl bg-emerald-700 px-3 py-2 text-xs font-semibold text-white"
+          className="flex items-center gap-1 rounded-xl bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
         >
           <Sparkles className="h-3.5 w-3.5" />
           Tanya AI
@@ -62,7 +132,7 @@ export function SearchIbarat({
 
       <select
         value={scope}
-        onChange={(e) => setScope(e.target.value)}
+        onChange={(e) => handleScopeChange(e.target.value)}
         className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
       >
         <option value="all">Semua Kitab Offline &amp; Al-Qur&apos;an</option>
@@ -87,78 +157,130 @@ export function SearchIbarat({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Ketik kata Arab / Indonesia (mis. kematian, niat)..."
-            className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm"
+            className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-8 text-sm"
           />
+          {query && (
+            <button
+              type="button"
+              onClick={handleClear}
+              aria-label="Hapus kata kunci"
+              className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
         <button
           type="submit"
-          className="rounded-xl bg-emerald-700 px-4 text-xs font-semibold text-white"
+          disabled={isSearching || !query.trim()}
+          className="rounded-xl bg-emerald-700 px-4 text-xs font-semibold text-white disabled:opacity-50"
         >
-          Cari
+          {isSearching ? 'Mencari...' : 'Cari'}
         </button>
       </form>
 
-      {history.length > 0 && !hasSearched && (
-        <div className="flex flex-wrap gap-1.5">
-          {history.map((h) => (
-            <button
-              key={h.id}
-              onClick={() => {
-                setQuery(h.query);
-                setScope(h.scope);
-                void runSearch(h.query, h.scope);
-              }}
-              className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs text-slate-600"
-            >
-              {h.query}
-            </button>
-          ))}
+      {errorMsg && (
+        <div className="flex items-start justify-between gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-900">
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            aria-label="Tutup pesan error"
+            className="shrink-0 text-red-700"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
-      {hasSearched && (
+      {history.length > 0 && !hasSearched && !isSearching && (
+        <div className="space-y-1.5">
+          <p className="text-[11px] font-medium text-slate-500">Riwayat Pencarian</p>
+          <div className="flex flex-wrap gap-1.5">
+            {history.map((h) => (
+              <button
+                key={h.id ?? `${h.query}-${h.searched_at}`}
+                type="button"
+                onClick={() => {
+                  setQuery(h.query);
+                  setScope(h.scope);
+                  void runSearch(h.query, h.scope);
+                }}
+                className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs text-slate-600 hover:border-emerald-400"
+              >
+                {h.query}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {isSearching && (
+        <div className="flex items-center justify-center gap-2 py-8 text-xs text-slate-500">
+          <Loader2 className="h-4 w-4 animate-spin text-emerald-700" />
+          Mencari ibarat di basis data lokal...
+        </div>
+      )}
+
+      {!isSearching && hasSearched && (
         <p className="text-xs font-semibold text-emerald-800">{results.length} ibarat ditemukan</p>
       )}
 
-      <div className="space-y-3">
-        {results.map((item, idx) => (
-          <div key={item.id} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-            <div className="mb-2 flex items-center justify-between text-xs font-medium text-emerald-800">
-              <span>
-                Ibarat #{idx + 1} · {item.title}
-              </span>
-              <span className="text-slate-500">{item.subtitle}</span>
+      {!isSearching && hasSearched && results.length === 0 && (
+        <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-xs text-slate-600">
+          Tidak ditemukan ibarat yang cocok pada cakupan ini. Coba kata kunci lain atau ubah
+          cakupan ke semua kitab offline.
+        </div>
+      )}
+
+      {!isSearching && (
+        <div className="space-y-3">
+          {results.map((item, idx) => (
+            <div
+              key={item.id}
+              className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+            >
+              <div className="mb-2 flex items-center justify-between gap-2 text-xs font-medium text-emerald-800">
+                <span>
+                  Ibarat #{idx + 1} · {item.title}
+                </span>
+                <span className="shrink-0 text-slate-500">{item.subtitle}</span>
+              </div>
+              <p dir="rtl" className="font-quran text-right text-xl leading-[2.2] text-slate-900">
+                {item.text_arabic}
+              </p>
+              <p className="mt-2 text-xs leading-relaxed text-slate-700">{item.translation_id}</p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => onOpenResult(item)}
+                  className="flex flex-1 items-center justify-center gap-1 rounded-xl bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Buka Halaman
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openWhatsAppShare(item)}
+                  className="flex items-center justify-center gap-1 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50"
+                >
+                  <MessageCircle className="h-3.5 w-3.5" />
+                  WA
+                </button>
+                <button
+                  type="button"
+                  disabled={sharingId === item.id}
+                  onClick={() => void handleShareCard(item)}
+                  className="flex items-center justify-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  {sharingId === item.id ? 'Proses...' : 'Kartu'}
+                </button>
+              </div>
             </div>
-            <p dir="rtl" className="font-quran text-right text-xl leading-[2.2] text-slate-900">
-              {item.text_arabic}
-            </p>
-            <p className="mt-2 text-xs text-slate-700">{item.translation_id}</p>
-            <div className="mt-3 flex gap-2">
-              <button
-                onClick={() => onOpenResult(item)}
-                className="flex flex-1 items-center justify-center gap-1 rounded-xl bg-emerald-50 py-2 text-xs font-semibold text-emerald-800"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                Buka Halaman
-              </button>
-              <button
-                onClick={() =>
-                  void shareQuoteCard({
-                    title: item.title,
-                    subtitle: item.subtitle,
-                    textArabic: item.text_arabic,
-                    translation: item.translation_id,
-                  })
-                }
-                className="flex items-center justify-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700"
-              >
-                <Share2 className="h-3.5 w-3.5" />
-                Bagikan
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
