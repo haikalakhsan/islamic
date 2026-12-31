@@ -3,7 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { AlertCircle, ArrowLeft, ExternalLink, Send, Sparkles } from 'lucide-react';
 import { db } from '../db';
 import type { SearchResultItem } from '../types/library';
-import type { UserPreferences } from '../types/srs';
+import type { UserPreferences } from '../types/preferences';
 import { askBookWithLocalRag, type AskBookResult } from '../services/ragAi';
 
 interface AskBookAIProps {
@@ -36,7 +36,12 @@ export function AskBookAI({
     setLoading(true);
     setError(null);
     try {
-      const response = await askBookWithLocalRag(question, scope, prefs.ai_provider, prefs.ai_api_key);
+      const response = await askBookWithLocalRag(
+        question,
+        scope,
+        prefs.ai_provider ?? 'gemini',
+        prefs.ai_api_key
+      );
       setResult(response);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menghubungi layanan AI.');

@@ -2,7 +2,8 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { ArrowRight, BookOpenCheck, Clock, History, Target } from 'lucide-react';
 import { db } from '../db';
 import type { Verse } from '../types/quran';
-import type { HifzProgress, UserPreferences } from '../types/srs';
+import type { HifzProgress } from '../types/srs';
+import type { UserPreferences } from '../types/preferences';
 import { getHeatmapClass } from '../services/srsEngine';
 import { getLocalDateString } from '../utils/date';
 
@@ -29,7 +30,11 @@ export function Progress({ prefs, onOpenSurah, onStartQuiz }: ProgressProps) {
 
   const progressMap = new Map<string, HifzProgress>(progressList.map((p) => [p.verse_key, p]));
 
-  const inScopeVerses = verses.filter((v) => prefs.hifz_scope_juz.includes(v.juz_number));
+  const inScopeVerses = verses.filter((v) =>
+    prefs.hifz_scope.type === 'juz'
+      ? prefs.hifz_scope.ids.includes(v.juz_number)
+      : prefs.hifz_scope.ids.includes(v.surah_number)
+  );
   const dueReviews = inScopeVerses.filter((v) => {
     const p = progressMap.get(v.verse_key);
     return p && p.status !== 'new' && p.next_review_date !== null && today >= p.next_review_date;
@@ -58,7 +63,8 @@ export function Progress({ prefs, onOpenSurah, onStartQuiz }: ProgressProps) {
         <div>
           <h1 className="text-lg font-bold text-slate-900">Progres Hafalan (Lokal)</h1>
           <p className="text-xs text-slate-500">
-            Cakupan aktif: Juz {prefs.hifz_scope_juz.join(', ')}
+            Cakupan aktif: {prefs.hifz_scope.type === 'juz' ? 'Juz' : 'Surat'}{' '}
+            {prefs.hifz_scope.ids.join(', ')}
             {prefs.is_pause_mode ? ' · Pause Mode Aktif' : ''}
           </p>
         </div>

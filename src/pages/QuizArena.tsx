@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Lightbulb, PauseCircle, Play, Square, Volume2, X } from 'lucide-react';
 import { db } from '../db';
-import type { UserPreferences } from '../types/srs';
+import type { UserPreferences } from '../types/preferences';
 import { useQuizSession } from '../hooks/useQuizSession';
 import { getLocalDateString } from '../utils/date';
 
@@ -32,7 +32,7 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
   const [audioError, setAudioError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
-  const juzScopeKey = prefs.hifz_scope_juz.join(',');
+  const juzScopeKey = prefs.hifz_scope.ids.join(',');
 
   const hubStats = useLiveQuery(async () => {
     const today = getLocalDateString(new Date(), prefs.timezone);
@@ -40,7 +40,11 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
       db.verses.toArray(),
       db.hifz_progress.toArray(),
     ]);
-    const inScope = allVerses.filter((v) => prefs.hifz_scope_juz.includes(v.juz_number));
+    const inScope = allVerses.filter((v) =>
+      prefs.hifz_scope.type === 'juz'
+        ? prefs.hifz_scope.ids.includes(v.juz_number)
+        : prefs.hifz_scope.ids.includes(v.surah_number)
+    );
     const progMap = new Map(allProgress.map((p) => [p.verse_key, p]));
 
     let weakDue = 0;
@@ -179,8 +183,9 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
 
         <div className="space-y-1.5 rounded-2xl border border-slate-200 bg-white p-4 text-xs text-slate-600">
           <p>
-            <span className="font-semibold text-slate-800">Cakupan aktif:</span> Juz{' '}
-            {prefs.hifz_scope_juz.length > 0 ? prefs.hifz_scope_juz.join(', ') : 'Belum dipilih'} (
+            <span className="font-semibold text-slate-800">Cakupan aktif:</span>{' '}
+            {prefs.hifz_scope.type === 'juz' ? 'Juz' : 'Surat'}{' '}
+            {prefs.hifz_scope.ids.length > 0 ? prefs.hifz_scope.ids.join(', ') : 'Belum dipilih'} (
             {hubStats?.inScopeCount ?? 0} ayat tersedia)
           </p>
           <p>

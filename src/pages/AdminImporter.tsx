@@ -33,14 +33,6 @@ interface TesseractModule {
   recognize?: (image: File, lang: string) => Promise<{ data: { text: string } }>;
 }
 
-const COVER_COLORS: Record<BookCategory, string> = {
-  fiqih: '#047857',
-  hadits: '#0369a1',
-  aqidah: '#6d28d9',
-  tafsir: '#b45309',
-  tasawuf: '#0f766e',
-};
-
 function parseCsvRows(rawInput: string): string[][] {
   const input = rawInput.replace(/^\uFEFF/, '');
   const rows: string[][] = [];
@@ -292,28 +284,34 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
     try {
       await db.transaction('rw', db.books, db.book_contents, async () => {
         const existing = await db.books.get(slug);
+        const rows: BookContent[] = validPages.map((p, idx) => ({
+          id: `${slug}:${p.page_number}:${idx + 1}`,
+          book_id: slug,
+          page_number: p.page_number,
+          paragraph_index: idx + 1,
+          chapter_title: p.chapter_title.trim() || `Halaman ${p.page_number}`,
+          text_arabic: p.text_arabic,
+          text_normalized: normalizeArabic(p.text_arabic),
+          translation_id: p.translation_id,
+        }));
+        const serializedSize = new TextEncoder().encode(JSON.stringify(rows)).length;
         await db.books.put({
           book_id: slug,
           title: title.trim(),
           author: author.trim() || 'Anonim',
           category,
           description: description.trim(),
-          cover_color: COVER_COLORS[category],
           total_pages: validPages.length,
+          version: existing?.version ?? '1.0.0',
+          size_bytes: serializedSize,
+          sha256: existing?.sha256 ?? '0'.repeat(64),
+          license: existing?.license ?? 'Impor Lokal /admin',
           is_downloaded: 1,
-          source_label: existing?.source_label || 'Impor Lokal /admin',
+          is_custom: 1,
           last_opened_at: existing?.last_opened_at ?? null,
         });
 
         await db.book_contents.where('book_id').equals(slug).delete();
-        const rows: BookContent[] = validPages.map((p) => ({
-          book_id: slug,
-          page_number: p.page_number,
-          chapter_title: p.chapter_title.trim() || `Halaman ${p.page_number}`,
-          text_arabic: p.text_arabic,
-          text_normalized: normalizeArabic(p.text_arabic),
-          translation_id: p.translation_id,
-        }));
         await db.book_contents.bulkAdd(rows);
       });
 
@@ -390,10 +388,13 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
       author: author.trim() || 'Anonim',
       category,
       description: description.trim(),
-      cover_color: COVER_COLORS[category],
       total_pages: validPages.length || pages.length,
+      version: '1.0.0',
+      size_bytes: new TextEncoder().encode(JSON.stringify(validPages)).length,
+      sha256: '0'.repeat(64),
+      license: 'Dataset Statis (/admin)',
       is_downloaded: 0,
-      source_label: 'Dataset Statis (/admin)',
+      is_custom: 1,
       last_opened_at: null,
     };
     const mergedCatalog = [

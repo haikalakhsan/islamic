@@ -1,7 +1,7 @@
 CREATE TABLE users (
   id CHAR(36) PRIMARY KEY,
   email VARCHAR(255) UNIQUE NOT NULL,
-  password_hash VARCHAR(255) NOT NULL,
+  password_hash VARCHAR(255) NOT NULL, -- argon2id atau bcrypt
   display_name VARCHAR(100) NOT NULL,
   is_pause_mode BOOLEAN DEFAULT FALSE,
   active_pause_session_id CHAR(36) NULL,
@@ -28,8 +28,10 @@ CREATE TABLE user_preferences (
   daily_target_questions INT DEFAULT 5,
   micro_quiz_enabled BOOLEAN DEFAULT TRUE,
   micro_quiz_prayers_json JSON NULL,
+  micro_quiz_timing ENUM('before', 'after') DEFAULT 'after',
   micro_quiz_offset_minutes INT DEFAULT 10,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL,
+  server_updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
@@ -66,7 +68,9 @@ CREATE TABLE quiz_logs (
   response_time_ms INT NOT NULL,
   answered_at DATETIME NOT NULL,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  server_updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX idx_user_answered (user_id, answered_at),
+  INDEX idx_server_pull (user_id, server_updated_at),
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
@@ -76,41 +80,43 @@ CREATE TABLE mutasyabihat_pairs (
   similar_verse_key VARCHAR(10) NOT NULL,
   similarity_note VARCHAR(255) NULL,
   verified_by VARCHAR(100) NULL,
+  -- Relasi berarah; jika simetris, sisipkan kedua arah secara eksplisit
+  UNIQUE KEY uk_pair (source_verse_key, similar_verse_key),
   INDEX idx_source (source_verse_key)
 );
 
--- Tabel Baru Fase 2: Katalog Kitab Cloud & Sinkronisasi Anotasi (Bookmark/Highlight)
 CREATE TABLE books (
-  book_id VARCHAR(100) PRIMARY KEY,
+  book_id VARCHAR(64) PRIMARY KEY,
   title VARCHAR(255) NOT NULL,
-  author VARCHAR(255) NOT NULL,
+  title_arabic VARCHAR(255) NULL,
   category ENUM('fiqih', 'hadits', 'aqidah', 'tafsir', 'tasawuf') NOT NULL,
+  author VARCHAR(150) NOT NULL,
   description TEXT NULL,
-  cover_color VARCHAR(20) DEFAULT '#047857',
   total_pages INT DEFAULT 0,
-  source_label VARCHAR(255) NULL,
-  content_json_url VARCHAR(500) NULL,
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  INDEX idx_category (category)
+  version VARCHAR(32) NOT NULL DEFAULT '1.0.0',
+  size_bytes INT UNSIGNED NOT NULL DEFAULT 0,
+  sha256 CHAR(64) NOT NULL,
+  license VARCHAR(100) NOT NULL,
+  content_url VARCHAR(512) NOT NULL,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 );
 
 CREATE TABLE user_annotations (
-  id VARCHAR(191) PRIMARY KEY,
+  id CHAR(36) PRIMARY KEY,
   user_id CHAR(36) NOT NULL,
   annotation_type ENUM('bookmark', 'highlight') NOT NULL,
   target_type ENUM('quran', 'book') NOT NULL,
-  target_id VARCHAR(150) NOT NULL,
-  color ENUM('yellow', 'green', 'blue', 'pink') NULL,
-  title VARCHAR(255) NULL,
-  excerpt TEXT NULL,
-  page_number INT NOT NULL,
-  surah_number INT NULL,
-  book_id VARCHAR(100) NULL,
-  is_deleted BOOLEAN DEFAULT FALSE,
-  created_at DATETIME NOT NULL,
+  target_id VARCHAR(128) NOT NULL, -- quran: verse_key; book: BookContent.id
+  page_number INT NULL,
+  start_offset INT NULL,
+  end_offset INT NULL,
+  quote_text TEXT NULL,
+  color VARCHAR(16) NULL,
+  note TEXT NULL,
+  deleted_at DATETIME NULL,        -- tombstone soft delete
   updated_at DATETIME NOT NULL,
   server_updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  INDEX idx_user_sync (user_id, server_updated_at),
+  INDEX idx_user_annotations (user_id, target_type),
+  INDEX idx_server_pull (user_id, server_updated_at),
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );

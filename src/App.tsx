@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { db, DEFAULT_PREFERENCES, ensureDatabaseSeeded } from './db';
 import type { SearchResultItem } from './types/library';
-import type { UserPreferences } from './types/srs';
+import type { UserPreferences } from './types/preferences';
 import { usePrayerTimes } from './hooks/usePrayerTimes';
 import { applyPauseShift } from './services/srsEngine';
 import { getLocalDateString } from './utils/date';
@@ -120,7 +120,7 @@ export function App() {
     };
   }, []);
 
-  const juzScopeKey = prefs.hifz_scope_juz.join(',');
+  const juzScopeKey = prefs.hifz_scope.ids.join(',');
 
   const dueCount =
     useLiveQuery(async () => {
@@ -132,8 +132,12 @@ export function App() {
       ]);
 
       const inScope =
-        prefs.hifz_scope_juz.length > 0
-          ? allVerses.filter((v) => prefs.hifz_scope_juz.includes(v.juz_number))
+        prefs.hifz_scope.ids.length > 0
+          ? allVerses.filter((v) =>
+              prefs.hifz_scope.type === 'juz'
+                ? prefs.hifz_scope.ids.includes(v.juz_number)
+                : prefs.hifz_scope.ids.includes(v.surah_number)
+            )
           : allVerses;
       const progMap = new Map(allProgress.map((p) => [p.verse_key, p]));
 
@@ -278,7 +282,7 @@ export function App() {
                   Pilih kota awal untuk jadwal sholat Kemenag RI offline:
                 </p>
                 <select
-                  value={prefs.city_id}
+                  value={prefs.city_id ?? ''}
                   onChange={(e) => {
                     const found = cities.find((c) => c.id === e.target.value);
                     if (!found) return;
