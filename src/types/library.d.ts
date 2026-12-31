@@ -7,13 +7,16 @@ export type AiProvider = 'gemini' | 'groq' | null;
 export interface Book {
   book_id: string;
   title: string;
+  title_arabic?: string;
   author: string;
   category: BookCategory;
   description: string;
   cover_color: string;
+  cover_url?: string;
   total_pages: number;
   is_downloaded: 0 | 1; // IndexedDB tidak dapat mengindeks boolean
   source_label: string;
+  source_url?: string;
   last_opened_at: string | null;
 }
 
@@ -34,6 +37,7 @@ export interface Bookmark {
   title: string;
   subtitle: string;
   page_number: number;
+  label?: string;
   surah_number?: number;
   book_id?: string;
   created_at: string;
@@ -46,6 +50,7 @@ export interface Highlight {
   target_id: string;
   color: HighlightColor;
   excerpt: string;
+  note?: string;
   page_number: number;
   surah_number?: number;
   book_id?: string;

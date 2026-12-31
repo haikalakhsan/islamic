@@ -1,7 +1,14 @@
 import type { Surah, Verse } from '../types/quran';
 import type { HifzProgress, HifzStatus, QuizQuestion } from '../types/srs';
+import type { ReaderTheme } from '../types/library';
 import { addDays, diffDays } from '../utils/date';
 import { getArabicRhyme } from '../utils/arabic';
+
+export interface ContextualPeekVerses {
+  prev: Verse | null;
+  target: Verse;
+  next: Verse | null;
+}
 
 /**
  * Ambang waktu cepat dinamis berbasis word_count (sudah bersih dari Basmalah).
@@ -136,57 +143,149 @@ export function applyPauseShift(
 }
 
 /**
- * Pemetaan status hafalan ke kelas warna lembut Heatmap Mushaf.
+ * Pemetaan status hafalan ke kelas warna lembut Heatmap Mushaf (dukungan tema terang/sepia/gelap).
  */
-export function getHeatmapClass(progress?: HifzProgress): string {
+export function getHeatmapClass(
+  progress?: HifzProgress,
+  theme: ReaderTheme = 'light'
+): string {
   const status: HifzStatus = progress?.status ?? 'new';
-  if (
+  const isWeak =
     status === 'weak' ||
-    (progress && progress.lapse_count >= 2 && progress.interval_days <= 3)
-  ) {
-    return 'bg-red-50 border-red-200 text-red-900';
+    Boolean(progress && progress.lapse_count >= 2 && progress.interval_days <= 3);
+
+  if (theme === 'dark') {
+    if (isWeak) return 'bg-red-950/60 border-red-700/70 text-red-100';
+    if (status === 'learning') return 'bg-amber-950/60 border-amber-600/70 text-amber-100';
+    if (status === 'review') return 'bg-emerald-950/60 border-emerald-700/70 text-emerald-100';
+    return 'bg-slate-900 border-slate-800 text-slate-100';
   }
-  if (status === 'learning') {
-    return 'bg-amber-50 border-amber-200 text-amber-900';
+
+  if (theme === 'sepia') {
+    if (isWeak) return 'bg-red-200/60 border-red-400/70 text-red-950';
+    if (status === 'learning') return 'bg-amber-200/80 border-amber-500/70 text-amber-950';
+    if (status === 'review') return 'bg-emerald-200/65 border-emerald-500/70 text-emerald-950';
+    return 'bg-amber-100/70 border-amber-300/80 text-amber-950';
   }
-  if (status === 'review') {
-    return 'bg-emerald-50 border-emerald-200 text-emerald-900';
-  }
+
+  if (isWeak) return 'bg-red-50 border-red-200 text-red-900';
+  if (status === 'learning') return 'bg-amber-50 border-amber-200 text-amber-900';
+  if (status === 'review') return 'bg-emerald-50 border-emerald-200 text-emerald-900';
   return 'bg-white border-slate-200 text-slate-900';
+}
+
+function groupVersesBySurah(allVerses: Verse[]): Map<number, Verse[]> {
+  const bySurah = new Map<number, Verse[]>();
+  for (const v of allVerses) {
+    const list = bySurah.get(v.surah_number) ?? [];
+    list.push(v);
+    bySurah.set(v.surah_number, list);
+  }
+  for (const list of bySurah.values()) {
+    list.sort((a, b) => a.ayah_number - b.ayah_number);
+  }
+  return bySurah;
+}
+
+function hasRepeatedSequence(
+  bySurah: Map<number, Verse[]>,
+  candidateSeq: Verse[],
+  targetSurahNumber: number,
+  targetStartIdx: number
+): boolean {
+  const seqLen = candidateSeq.length;
+  if (seqLen === 0) return false;
+
+  for (const [surahNum, surahVerses] of bySurah.entries()) {
+    const maxStart = surahVerses.length - seqLen;
+    for (let start = 0; start <= maxStart; start++) {
+      if (surahNum === targetSurahNumber && start === targetStartIdx) continue;
+
+      let matchesAll = true;
+      for (let offset = 0; offset < seqLen; offset++) {
+        if (
+          surahVerses[start + offset].text_normalized !==
+          candidateSeq[offset].text_normalized
+        ) {
+          matchesAll = false;
+          break;
+        }
+      }
+
+      if (matchesAll) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function shuffleArray<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+/**
+ * Mengambil konteks ayat sebelum, target, dan sesudah untuk Contextual Peek Mushaf.
+ */
+export function getContextualPeekVerses(
+  targetVerse: Verse,
+  allVerses: Verse[]
+): ContextualPeekVerses {
+  const sameSurah = allVerses
+    .filter((v) => v.surah_number === targetVerse.surah_number)
+    .sort((a, b) => a.ayah_number - b.ayah_number);
+
+  const prev = sameSurah.find((v) => v.ayah_number === targetVerse.ayah_number - 1) ?? null;
+  const next = sameSurah.find((v) => v.ayah_number === targetVerse.ayah_number + 1) ?? null;
+
+  return { prev, target: targetVerse, next };
 }
 
 /**
  * Generator soal pilihan ganda cerdas (Prioritas 2: Rima, Prioritas 3: Ayat Berdekatan, Cadangan Lintas Surat).
- * Mendukung perluasan konteks ayat berulang dan pemantik "Awal surat ...".
+ * Mendukung perluasan konteks rangkaian multi-ayat berulang dan pemantik "Awal surat ...".
  */
 export function buildQuizQuestion(
   targetVerse: Verse,
   allVerses: Verse[],
   surahMap: Map<number, Surah>
 ): QuizQuestion {
-  const sameSurah = allVerses.filter((v) => v.surah_number === targetVerse.surah_number);
+  const bySurah = groupVersesBySurah(allVerses);
+  const sameSurah = bySurah.get(targetVerse.surah_number) ?? [];
   const targetSurah = surahMap.get(targetVerse.surah_number);
+  const surahLabel = targetSurah?.name_simple ?? `Surat ${targetVerse.surah_number}`;
 
   let promptVerses: Verse[] = [];
   let promptHeader: string | null = null;
 
   if (targetVerse.ayah_number === 1) {
-    promptHeader = `Awal surat ${targetSurah?.name_simple ?? targetVerse.surah_number} ...`;
+    promptHeader = `Awal surat ${surahLabel} …`;
   } else {
     const prevIdx = sameSurah.findIndex((v) => v.ayah_number === targetVerse.ayah_number - 1);
     if (prevIdx >= 0) {
-      promptVerses = [sameSurah[prevIdx]];
-      // Cek ambiguitas (ayat berulang) dan perluas konteks mundur jika perlu
-      let cursor = prevIdx - 1;
-      while (cursor >= 0) {
-        const joined = promptVerses.map((p) => p.text_normalized).join(' ');
-        const duplicates = allVerses.filter(
-          (v) => v.text_normalized === joined && v.verse_key !== promptVerses[0].verse_key
-        );
-        if (duplicates.length === 0) break;
-        promptVerses = [sameSurah[cursor], ...promptVerses];
-        cursor -= 1;
+      let startIdx = prevIdx;
+      promptVerses = [sameSurah[startIdx]];
+
+      while (
+        startIdx > 0 &&
+        sameSurah[startIdx - 1].ayah_number === promptVerses[0].ayah_number - 1 &&
+        hasRepeatedSequence(bySurah, promptVerses, targetVerse.surah_number, startIdx)
+      ) {
+        startIdx -= 1;
+        promptVerses = [sameSurah[startIdx], ...promptVerses];
       }
+
+      if (hasRepeatedSequence(bySurah, promptVerses, targetVerse.surah_number, startIdx)) {
+        promptHeader = `QS. ${surahLabel} (ayat berulang)`;
+      }
+    } else {
+      promptHeader = `QS. ${surahLabel} · lanjutan ayat ke-${targetVerse.ayah_number}`;
     }
   }
 
@@ -204,7 +303,7 @@ export function buildQuizQuestion(
     }
   };
 
-  // Prioritas 2: Rima akhir sama dalam juz/surat yang sama
+  // Prioritas 2: Rima akhir sama dalam juz yang sama
   pushUnique(
     allVerses.filter(
       (v) =>
@@ -212,9 +311,9 @@ export function buildQuizQuestion(
         getArabicRhyme(v.text_normalized) === targetRhyme
     )
   );
-  // Prioritas 3: Ayat berdekatan dalam surat yang sama
+  // Prioritas 3: Ayat berdekatan dalam surat yang sama (tanpa mutasi array)
   pushUnique(
-    sameSurah.sort(
+    [...sameSurah].sort(
       (a, b) =>
         Math.abs(a.ayah_number - targetVerse.ayah_number) -
         Math.abs(b.ayah_number - targetVerse.ayah_number)
@@ -222,8 +321,10 @@ export function buildQuizQuestion(
   );
   // Cadangan lintas surat dalam juz yang sama
   pushUnique(allVerses.filter((v) => v.juz_number === targetVerse.juz_number));
+  // Cadangan terakhir jika dataset lokal masih kecil (misal sampel awal)
+  pushUnique(allVerses);
 
-  const options = [targetVerse, ...distractors].sort(() => Math.random() - 0.5);
+  const options = shuffleArray([targetVerse, ...distractors]);
 
   return {
     targetVerse,
