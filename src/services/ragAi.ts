@@ -1,4 +1,5 @@
-import type { AiProvider, SearchResultItem } from '../types/library';
+import type { SearchResultItem } from '../types/library';
+import type { AiProvider } from '../types/preferences';
 import { searchIbarat } from './searchEngine';
 
 export interface AskBookResult {

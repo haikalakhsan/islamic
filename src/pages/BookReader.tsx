@@ -12,7 +12,8 @@ import {
   Share2,
 } from 'lucide-react';
 import { db } from '../db';
-import type { Highlight, HighlightColor, ReaderTheme } from '../types/library';
+import type { Highlight, HighlightColor } from '../types/annotations';
+import type { ReaderTheme } from '../types/preferences';
 import { shareQuoteCard } from '../services/shareCard';
 
 interface BookReaderProps {
@@ -135,18 +136,18 @@ export function BookReader({
       await db.bookmarks.put({
         id,
         target_type: 'book',
-        target_id: `${bookId}:${page}`,
-        title: book?.title ?? bookId,
-        subtitle: `${chapterTitle} · Hal. ${page}`,
+        target_id: `${bookId}:${page}:1`,
         page_number: page,
-        book_id: bookId,
+        label: `${book?.title ?? bookId} · ${chapterTitle}`,
+        is_deleted: 0,
+        deleted_at: null,
         created_at: now,
         updated_at: now,
       });
     }
   };
 
-  const cycleHighlight = async (contentId: number, excerpt: string, page: number) => {
+  const cycleHighlight = async (contentId: string | number, excerpt: string, page: number) => {
     const id = `hl:book:${bookId}:${page}:${contentId}`;
     const existing = highlightMap.get(id);
     const now = new Date().toISOString();
@@ -155,11 +156,14 @@ export function BookReader({
       await db.highlights.put({
         id,
         target_type: 'book',
-        target_id: `${bookId}:${page}`,
-        color: 'yellow',
-        excerpt,
+        target_id: String(contentId),
         page_number: page,
-        book_id: bookId,
+        start_offset: 0,
+        end_offset: excerpt.length,
+        quote_text: excerpt,
+        color: 'yellow',
+        is_deleted: 0,
+        deleted_at: null,
         created_at: now,
         updated_at: now,
       });

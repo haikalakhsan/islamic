@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { Geolocation } from '@capacitor/geolocation';
-import type { City } from '../types/quran';
+import type { City } from '../types/preferences';
 
 export interface LocalLocationResult {
   lat: number;

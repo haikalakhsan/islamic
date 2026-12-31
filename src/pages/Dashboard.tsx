@@ -11,8 +11,8 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { db } from '../db';
-import type { PrayerName, PrayerTimesCache, UserPreferences } from '../types/srs';
-import { addDays, getLocalDateString } from '../utils/date';
+import type { PrayerName, PrayerTimesCache, UserPreferences } from '../types/preferences';
+import { addDays, formatTimeHHMM, getLocalDateString } from '../utils/date';
 
 interface DashboardProps {
   prefs: UserPreferences;
@@ -115,19 +115,22 @@ export function Dashboard({
     if (!todayTimes) return null;
 
     for (const p of FARDHU_PRAYERS) {
-      const targetSec = parseTimeToSeconds(todayTimes[p.key]);
+      const timeStr = formatTimeHHMM(new Date(todayTimes.times_iso[p.key]), todayTimes.timezone);
+      const targetSec = parseTimeToSeconds(timeStr);
       if (targetSec !== null && targetSec > nowSeconds) {
         return {
           key: p.key,
           label: p.label,
-          time: todayTimes[p.key],
+          time: timeStr,
           countdown: formatCountdown(targetSec - nowSeconds),
           isTomorrow: false,
         };
       }
     }
 
-    const nextFajrStr = tomorrowTimes?.fajr ?? todayTimes.fajr;
+    const nextFajrStr = tomorrowTimes
+      ? formatTimeHHMM(new Date(tomorrowTimes.times_iso.fajr), tomorrowTimes.timezone)
+      : formatTimeHHMM(new Date(todayTimes.times_iso.fajr), todayTimes.timezone);
     const fajrSec = parseTimeToSeconds(nextFajrStr);
     if (fajrSec === null) return null;
     return {
@@ -141,12 +144,12 @@ export function Dashboard({
 
   const scheduleItems = todayTimes
     ? [
-        { key: 'fajr' as const, label: 'Subuh', time: todayTimes.fajr },
-        { key: 'sunrise' as const, label: 'Terbit', time: todayTimes.sunrise },
-        { key: 'dhuhr' as const, label: 'Zuhur', time: todayTimes.dhuhr },
-        { key: 'asr' as const, label: 'Asar', time: todayTimes.asr },
-        { key: 'maghrib' as const, label: 'Maghrib', time: todayTimes.maghrib },
-        { key: 'isha' as const, label: 'Isya', time: todayTimes.isha },
+        { key: 'fajr' as const, label: 'Subuh', time: formatTimeHHMM(new Date(todayTimes.times_iso.fajr), todayTimes.timezone) },
+        { key: 'sunrise' as const, label: 'Terbit', time: formatTimeHHMM(new Date(todayTimes.times_iso.sunrise), todayTimes.timezone) },
+        { key: 'dhuhr' as const, label: 'Zuhur', time: formatTimeHHMM(new Date(todayTimes.times_iso.dhuhr), todayTimes.timezone) },
+        { key: 'asr' as const, label: 'Asar', time: formatTimeHHMM(new Date(todayTimes.times_iso.asr), todayTimes.timezone) },
+        { key: 'maghrib' as const, label: 'Maghrib', time: formatTimeHHMM(new Date(todayTimes.times_iso.maghrib), todayTimes.timezone) },
+        { key: 'isha' as const, label: 'Isya', time: formatTimeHHMM(new Date(todayTimes.times_iso.isha), todayTimes.timezone) },
       ]
     : [];
 
@@ -164,7 +167,7 @@ export function Dashboard({
             </h1>
             <p className="mt-0.5 flex items-center gap-1 text-[11px] text-emerald-100">
               <MapPin className="h-3 w-3 shrink-0" />
-              {prefs.lat.toFixed(4)}, {prefs.lng.toFixed(4)} · {prefs.timezone}
+              {(prefs.lat ?? -6.1783).toFixed(4)}, {(prefs.lng ?? 106.6319).toFixed(4)} · {prefs.timezone}
             </p>
             <p className="mt-0.5 text-[10px] text-emerald-200">
               Subuh 20° · Isya 18° · Asar Shafi · Ihtiyat ({fmtAdj(adj.fajr)}/

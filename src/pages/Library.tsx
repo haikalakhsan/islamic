@@ -77,12 +77,15 @@ export function Library({ onOpenBook, onOpenSearch, onOpenAskAI }: LibraryProps)
           typeof record.translation_id === 'string' ? record.translation_id : '';
         if (!textArabic.trim() && !translationId.trim()) continue;
 
+        const pageNumber =
+          typeof record.page_number === 'number' && Number.isFinite(record.page_number) && record.page_number > 0
+            ? record.page_number
+            : i + 1;
         normalizedRows.push({
+          id: `${book.book_id}:${pageNumber}:${i + 1}`,
           book_id: book.book_id,
-          page_number:
-            typeof record.page_number === 'number' && Number.isFinite(record.page_number) && record.page_number > 0
-              ? record.page_number
-              : i + 1,
+          page_number: pageNumber,
+          paragraph_index: i + 1,
           chapter_title:
             typeof record.chapter_title === 'string' && record.chapter_title.trim()
               ? record.chapter_title.trim()
@@ -208,8 +211,7 @@ export function Library({ onOpenBook, onOpenSearch, onOpenAskAI }: LibraryProps)
             className="flex gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-sm"
           >
             <div
-              className="flex h-20 w-14 shrink-0 items-center justify-center rounded-xl text-white"
-              style={{ backgroundColor: book.cover_color }}
+              className="flex h-20 w-14 shrink-0 items-center justify-center rounded-xl bg-emerald-700 text-white"
             >
               <BookOpen className="h-6 w-6 opacity-90" />
             </div>

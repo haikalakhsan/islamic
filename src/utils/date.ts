@@ -1,39 +1,39 @@
-/**
- * Mengembalikan string tanggal lokal (YYYY-MM-DD) berdasarkan zona waktu pengguna.
- */
-export function getLocalDateString(date: Date = new Date(), timeZone?: string): string {
+const MS_PER_DAY = 86_400_000;
+
+export function getLocalDateString(date: Date = new Date(), timezone?: string): string {
   const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone,
+    timeZone: timezone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
   });
-  return formatter.format(date);
+  return formatter.format(date); // YYYY-MM-DD
 }
 
-/**
- * Menambahkan sejumlah hari ke string YYYY-MM-DD tanpa bug pergeseran UTC.
- */
+function parseDateOnlyUtc(dateStr: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!match) {
+    throw new Error(`Format tanggal lokal tidak valid (harus YYYY-MM-DD): ${dateStr}`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  return Date.UTC(year, month - 1, day);
+}
+
 export function addDays(dateStr: string, days: number): string {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  return dt.toISOString().slice(0, 10);
+  const utcMs = parseDateOnlyUtc(dateStr) + Math.trunc(days) * MS_PER_DAY;
+  const d = new Date(utcMs);
+  const year = d.getUTCFullYear();
+  const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 }
 
-/**
- * Menghitung selisih hari (endDate - startDate) dalam bilangan bulat.
- */
-export function diffDays(endDateStr: string, startDateStr: string): number {
-  const [y1, m1, d1] = startDateStr.split('-').map(Number);
-  const [y2, m2, d2] = endDateStr.split('-').map(Number);
-  const t1 = Date.UTC(y1, m1 - 1, d1);
-  const t2 = Date.UTC(y2, m2 - 1, d2);
-  return Math.max(0, Math.round((t2 - t1) / 86_400_000));
+export function diffDays(laterDateStr: string, earlierDateStr: string): number {
+  return Math.round((parseDateOnlyUtc(laterDateStr) - parseDateOnlyUtc(earlierDateStr)) / MS_PER_DAY);
 }
 
-/**
- * Format objek Date menjadi jam lokal HH:mm.
- */
 export function formatTimeHHMM(date: Date, timeZone: string): string {
   return new Intl.DateTimeFormat('id-ID', {
     timeZone,
@@ -43,4 +43,8 @@ export function formatTimeHHMM(date: Date, timeZone: string): string {
   })
     .format(date)
     .replace('.', ':');
+}
+
+export function nowUtcIso(): string {
+  return new Date().toISOString();
 }

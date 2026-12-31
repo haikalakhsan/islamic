@@ -9,7 +9,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { db } from '../../db';
-import type { UserPreferences } from '../../types/srs';
+import type { UserPreferences } from '../../types/preferences';
 import { isNativePlatform, requestNotificationPermission } from '../../services/alarm';
 import { detectLocalLocation } from '../../services/geolocation';
 
@@ -63,13 +63,17 @@ export function OnboardingModal({ initialPrefs, onComplete }: OnboardingModalPro
 
   const toggleJuz = (juz: number) => {
     setDraft((prev) => {
-      const exists = prev.hifz_scope_juz.includes(juz);
-      if (exists && prev.hifz_scope_juz.length === 1) return prev;
+      const currentIds = prev.hifz_scope.ids;
+      const exists = currentIds.includes(juz);
+      if (exists && currentIds.length === 1) return prev;
       return {
         ...prev,
-        hifz_scope_juz: exists
-          ? prev.hifz_scope_juz.filter((j) => j !== juz)
-          : [...prev.hifz_scope_juz, juz].sort((a, b) => a - b),
+        hifz_scope: {
+          type: 'juz',
+          ids: exists
+            ? currentIds.filter((j) => j !== juz)
+            : [...currentIds, juz].sort((a, b) => a - b),
+        },
       };
     });
   };
@@ -119,7 +123,7 @@ export function OnboardingModal({ initialPrefs, onComplete }: OnboardingModalPro
                 Koordinat GPS hanya diproses lokal di perangkat Anda.
               </p>
               <select
-                value={draft.city_id}
+                value={draft.city_id ?? ''}
                 onChange={(e) => handleCitySelect(e.target.value)}
                 className="w-full rounded-xl border border-slate-300 p-2.5 text-sm"
               >
@@ -154,7 +158,7 @@ export function OnboardingModal({ initialPrefs, onComplete }: OnboardingModalPro
               </p>
               <div className="grid max-h-36 grid-cols-6 gap-1.5 overflow-y-auto rounded-xl border border-slate-200 p-2">
                 {Array.from({ length: 30 }, (_, i) => i + 1).map((juz) => {
-                  const active = draft.hifz_scope_juz.includes(juz);
+                  const active = draft.hifz_scope.ids.includes(juz);
                   return (
                     <button
                       key={juz}

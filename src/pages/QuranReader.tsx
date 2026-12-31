@@ -18,7 +18,8 @@ import {
 } from 'lucide-react';
 import { db } from '../db';
 import { useQuran } from '../hooks/useQuran';
-import type { Highlight, HighlightColor, ReaderTheme } from '../types/library';
+import type { Highlight, HighlightColor } from '../types/annotations';
+import type { ReaderTheme } from '../types/preferences';
 import { getHeatmapClass } from '../services/srsEngine';
 import { shareQuoteCard } from '../services/shareCard';
 import { AudioPlayer } from '../components/quran/AudioPlayer';
@@ -206,7 +207,7 @@ export function QuranReader({
     verseKey: string,
     surahNum: number,
     pageNum: number,
-    translation: string
+    _translation: string
   ) => {
     const id = `quran:${verseKey}`;
     if (bookmarkSet.has(id)) {
@@ -218,10 +219,10 @@ export function QuranReader({
         id,
         target_type: 'quran',
         target_id: verseKey,
-        title: `QS. ${sName} (${verseKey})`,
-        subtitle: translation.slice(0, 60),
         page_number: pageNum,
-        surah_number: surahNum,
+        label: `QS. ${sName} (${verseKey})`,
+        is_deleted: 0,
+        deleted_at: null,
         created_at: now,
         updated_at: now,
       });
@@ -230,9 +231,9 @@ export function QuranReader({
 
   const cycleHighlight = async (
     verseKey: string,
-    surahNum: number,
+    _surahNum: number,
     pageNum: number,
-    translation: string
+    _translation: string
   ) => {
     const id = `hl:quran:${verseKey}`;
     const existing = highlightMap.get(id);
@@ -243,10 +244,13 @@ export function QuranReader({
         id,
         target_type: 'quran',
         target_id: verseKey,
-        color: 'yellow',
-        excerpt: translation.slice(0, 80),
         page_number: pageNum,
-        surah_number: surahNum,
+        start_offset: 0,
+        end_offset: Math.min(80, _translation.length),
+        quote_text: _translation.slice(0, 80),
+        color: 'yellow',
+        is_deleted: 0,
+        deleted_at: null,
         created_at: now,
         updated_at: now,
       });

@@ -1,9 +1,10 @@
 import { useCallback, useState } from 'react';
 import { db } from '../db';
 import type { Surah, Verse } from '../types/quran';
-import type { HifzProgress, QuizQuestion, UserPreferences } from '../types/srs';
+import type { HifzProgress, QuizQuestion } from '../types/srs';
+import type { UserPreferences } from '../types/preferences';
 import { buildQuizQuestion, evaluateQuality, updateHifzProgress } from '../services/srsEngine';
-import { getLocalDateString } from '../utils/date';
+import { getLocalDateString, nowUtcIso } from '../utils/date';
 
 export function useQuizSession(prefs: UserPreferences) {
   const [questions, setQuestions] = useState<QuizQuestion[]>([]);
@@ -24,7 +25,11 @@ export function useQuizSession(prefs: UserPreferences) {
     const surahMap = new Map<number, Surah>(allSurahs.map((s) => [s.surah_number, s]));
     const progMap = new Map<string, HifzProgress>(allProgress.map((p) => [p.verse_key, p]));
 
-    const inScope = allVerses.filter((v) => prefs.hifz_scope_juz.includes(v.juz_number));
+    const inScope = allVerses.filter((v) =>
+      prefs.hifz_scope.type === 'juz'
+        ? prefs.hifz_scope.ids.includes(v.juz_number)
+        : prefs.hifz_scope.ids.includes(v.surah_number)
+    );
 
     // Prioritas 1: Ayat 'weak' jatuh tempo
     const weakDue = inScope
@@ -81,18 +86,19 @@ export function useQuizSession(prefs: UserPreferences) {
   }, [prefs]);
 
   const submitAnswer = useCallback(
-    async (selectedVerseKey: string, hintUsed: boolean) => {
+    async (selectedVerseKey: string, hintUsed: boolean, isSkipped = false) => {
       const current = questions[currentIndex];
       if (!current) return;
 
-      const isCorrect = selectedVerseKey === current.correctVerseKey;
+      const isCorrect = !isSkipped && selectedVerseKey === current.correctVerseKey;
       const responseTimeMs = Date.now() - startedAt;
       const today = getLocalDateString(new Date(), prefs.timezone);
       const quality = evaluateQuality(
         isCorrect,
         hintUsed,
         responseTimeMs,
-        current.targetVerse.word_count
+        current.targetVerse.word_count,
+        isSkipped
       );
 
       const existing = await db.hifz_progress.get(current.targetVerse.verse_key);
@@ -113,23 +119,20 @@ export function useQuizSession(prefs: UserPreferences) {
         is_due_review: isDueReview,
         quality,
         response_time_ms: responseTimeMs,
-        answered_at: new Date().toISOString(),
+        answered_at: nowUtcIso(),
         synced: 0,
       });
 
       if (isCorrect) {
         setCorrectCount((c) => c + 1);
-      } else {
-        setPeekVerse(current.targetVerse);
-      }
-
-      if (isCorrect) {
         if (currentIndex + 1 >= questions.length) {
           setSessionDone(true);
         } else {
           setCurrentIndex((idx) => idx + 1);
           setStartedAt(Date.now());
         }
+      } else {
+        setPeekVerse(current.targetVerse);
       }
     },
     [questions, currentIndex, startedAt, prefs.timezone]

@@ -24,8 +24,9 @@ import {
   X,
 } from 'lucide-react';
 import { db } from '../db';
-import type { AiProvider, ReaderTheme } from '../types/library';
-import type { AdhanSound, PrayerAdjustments, PrayerName, UserPreferences } from '../types/srs';
+import type { AiProvider, PrayerName, ReaderTheme, UserPreferences } from '../types/preferences';
+type PrayerAdjustments = Record<PrayerName, number>;
+type AdhanSound = UserPreferences['adhan_sound'];
 import { exportBackupJson, importBackupJson } from '../services/backup';
 import { isNativePlatform, requestNotificationPermission } from '../services/alarm';
 
@@ -189,15 +190,16 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
   };
 
   const toggleJuzScope = async (juz: number) => {
-    const exists = prefs.hifz_scope_juz.includes(juz);
-    if (exists && prefs.hifz_scope_juz.length <= 1) {
+    const currentIds = prefs.hifz_scope.ids;
+    const exists = currentIds.includes(juz);
+    if (exists && currentIds.length <= 1) {
       setStatusBanner({ type: 'error', text: 'Minimal harus ada 1 Juz dalam cakupan hafalan.' });
       return;
     }
-    const nextScope = exists
-      ? prefs.hifz_scope_juz.filter((j) => j !== juz)
-      : [...prefs.hifz_scope_juz, juz].sort((a, b) => a - b);
-    await onUpdatePrefs({ ...prefs, hifz_scope_juz: nextScope });
+    const nextIds = exists
+      ? currentIds.filter((j) => j !== juz)
+      : [...currentIds, juz].sort((a, b) => a - b);
+    await onUpdatePrefs({ ...prefs, hifz_scope: { type: 'juz', ids: nextIds } });
   };
 
   const handleFontScaleChange = (nextScale: number) => {
@@ -348,13 +350,13 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
           </button>
         </div>
         <select
-          value={prefs.city_id}
+          value={prefs.city_id ?? ''}
           onChange={(e) => void handleCityChange(e.target.value)}
           className="w-full rounded-xl border border-slate-300 p-2.5 text-sm"
         >
           {prefs.city_id === 'GPS-LOCAL' && (
             <option value="GPS-LOCAL">
-              Lokasi GPS Lokal ({prefs.lat.toFixed(4)}, {prefs.lng.toFixed(4)})
+              Lokasi GPS Lokal ({(prefs.lat ?? -6.1783).toFixed(4)}, {(prefs.lng ?? 106.6319).toFixed(4)})
             </option>
           )}
           {cities.map((c) => (
@@ -365,7 +367,7 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
         </select>
         <p className="text-[11px] text-slate-500">
           Kemenag RI · Subuh 20° · Isya 18° · Asar Shafi · Koordinat aktif:{' '}
-          {prefs.lat.toFixed(4)}, {prefs.lng.toFixed(4)} ({prefs.timezone}). GPS hanya diproses
+          {(prefs.lat ?? -6.1783).toFixed(4)}, {(prefs.lng ?? 106.6319).toFixed(4)} ({prefs.timezone}). GPS hanya diproses
           lokal.
         </p>
 
@@ -373,7 +375,7 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
           <p className="mb-1.5 text-xs font-semibold text-slate-700">Koreksi Ihtiyat (menit)</p>
           <div className="grid grid-cols-3 gap-2">
             {ADJUSTMENT_FIELDS.map((field) => (
-              <label key={field.key} className="space-y-1 text-[11px] text-slate-600">
+              <label key={String(field.key)} className="space-y-1 text-[11px] text-slate-600">
                 <span>{field.label}</span>
                 <input
                   type="number"
@@ -385,7 +387,10 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
                     const clamped = Number.isFinite(parsed)
                       ? Math.max(-30, Math.min(30, Math.trunc(parsed)))
                       : 0;
-                    setAdjustmentsDraft((prev) => ({ ...prev, [field.key]: clamped }));
+                    setAdjustmentsDraft((prev: PrayerAdjustments) => ({
+                      ...prev,
+                      [field.key]: clamped,
+                    }));
                   }}
                   className="w-full rounded-lg border border-slate-300 px-2 py-1 text-xs text-slate-900"
                 />
@@ -600,7 +605,7 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
           <p className="mb-1.5 text-xs font-medium text-slate-600">Cakupan Juz Hafalan</p>
           <div className="grid grid-cols-6 gap-1.5">
             {ALL_JUZ.map((juz) => {
-              const selected = prefs.hifz_scope_juz.includes(juz);
+              const selected = prefs.hifz_scope.ids.includes(juz);
               return (
                 <button
                   key={juz}
@@ -695,7 +700,8 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
           value={prefs.ai_provider ?? ''}
           onChange={(e) => {
             const val = e.target.value;
-            const nextProvider: AiProvider = val === 'gemini' || val === 'groq' ? val : null;
+            const nextProvider: AiProvider | null =
+              val === 'gemini' || val === 'groq' ? val : null;
             void onUpdatePrefs({ ...prefs, ai_provider: nextProvider });
           }}
           className="w-full rounded-xl border border-slate-300 p-2.5 text-sm"

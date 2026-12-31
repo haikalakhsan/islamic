@@ -1,37 +1,95 @@
+const ARABIC_DIACRITICS_RE = /[\u064B-\u065F\u0670]/g;
+const ARABIC_WAQAF_TATWEEL_RE = /[\u06D6-\u06ED\u0640]/g;
+const ARABIC_CHAR_RE = /[\u0600-\u06FF]/;
+
 /**
- * Normalisasi Teks Arab sesuai spesifikasi algoritma:
- * 1. Hapus harakat/diakritik vokal (U+064B-U+065F, U+0670)
- * 2. Hapus tanda waqaf/tajwid/ornamen Mushaf (U+06D6-U+06ED, tatweel U+0640)
- * 3. Seragamkan bentuk Alif & Hamzah -> ا
- * 4. Seragamkan Ya / Alif Maqshurah -> ي
- * 5. Seragamkan Ta Marbutah -> ه (untuk pencocokan rima akhir)
- * 6. Rapikan spasi ganda & trim
+ * Pemetaan kata umum Utsmani (tanpa superscript alif) ke padanan ejaan Imla'i
+ * yang sudah dinormalisasi. Hanya dipakai untuk indeks pencarian FTS,
+ * BUKAN untuk mengubah teks Arab asli yang ditampilkan.
  */
-export function normalizeArabic(text: string): string {
-  return text
-    .replace(/[\u064B-\u065F\u0670]/g, '')
-    .replace(/[\u06D6-\u06ED\u0640]/g, '')
-    .replace(/[أإآٱ]/g, 'ا')
-    .replace(/[ىي]/g, 'ي')
-    .replace(/ة/g, 'ه')
-    .replace(/\s+/g, ' ')
-    .trim();
+const UTSMANI_TO_IMLA_MAP: Readonly<Record<string, string>> = {
+  الرحمن: 'الرحمان',
+  رحمن: 'رحمان',
+  الكتب: 'الكتاب',
+  كتب: 'كتاب',
+  ملك: 'مالك',
+  الصلوه: 'الصلاه',
+  صلوه: 'صلاه',
+  الزكوه: 'الزكاه',
+  زكوه: 'زكاه',
+  الحيوه: 'الحياه',
+  حيوه: 'حياه',
+  السموت: 'السماوات',
+  سموت: 'سماوات',
+  العلمين: 'العالمين',
+  ذلك: 'ذالك',
+  هذا: 'هاذا',
+};
+
+export interface NormalizeArabicOptions {
+  stripStandaloneHamza?: boolean;
 }
 
 /**
- * Mengambil 2 huruf terakhir dari teks yang telah dinormalisasi untuk pencocokan rima (fashilah).
+ * Normalisasi teks Arab untuk pencarian ketat, deduplikasi opsi,
+ * deteksi ayat berulang, dan rima akhir (fashilah).
  */
-export function getArabicRhyme(normalizedText: string): string {
-  const clean = normalizedText.replace(/[^\u0621-\u064A]/g, '');
-  return clean.slice(-2);
+export function normalizeArabic(
+  text: string,
+  options: NormalizeArabicOptions = {},
+): string {
+  let out = text
+    .replace(ARABIC_DIACRITICS_RE, '')
+    .replace(ARABIC_WAQAF_TATWEEL_RE, '')
+    .replace(/[\u0623\u0625\u0622\u0671]/g, '\u0627') // أ إ آ ٱ -> ا
+    .replace(/\u0624/g, '\u0648')                     // ؤ -> و
+    .replace(/\u0626/g, '\u064A')                     // ئ -> ي
+    .replace(/\u0649/g, '\u064A')                     // ى -> ي
+    .replace(/\u0629/g, '\u0647');                    // ة -> ه
+
+  if (options.stripStandaloneHamza) {
+    out = out.replace(/\u0621/g, '');
+  }
+
+  return out.replace(/\s+/g, ' ').trim();
 }
 
 /**
- * Verifikasi integritas checksum SHA-256 dataset lokal.
+ * Membentuk representasi pencarian ejaan Imla'i terpisah dari text_normalized.
  */
-export async function verifySha256(content: ArrayBuffer, expectedHex: string): Promise<boolean> {
-  const hashBuffer = await crypto.subtle.digest('SHA-256', content);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  const hashHex = hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
-  return hashHex.toLowerCase() === expectedHex.toLowerCase();
+export function toImlaSearchText(text: string): string {
+  const normalized = normalizeArabic(text);
+  if (!normalized) return '';
+  return normalized
+    .split(' ')
+    .map((token) => UTSMANI_TO_IMLA_MAP[token] ?? token)
+    .join(' ');
+}
+
+export function isArabicText(text: string): boolean {
+  return ARABIC_CHAR_RE.test(text);
+}
+
+export function countArabicWords(text: string): number {
+  const normalized = normalizeArabic(text);
+  if (!normalized) return 0;
+  return normalized.split(' ').filter(Boolean).length;
+}
+
+export function getRhymeSuffix(text: string): string {
+  const normalized = normalizeArabic(text, { stripStandaloneHamza: true }).replace(/\s+/g, '');
+  return normalized.slice(-2);
+}
+
+/**
+ * Membandingkan rima akhir (fashilah); akhiran mad aridh lissukun "ين" dan "ون"
+ * diperlakukan setara.
+ */
+export function areRhymesEquivalent(textA: string, textB: string): boolean {
+  const suffixA = getRhymeSuffix(textA);
+  const suffixB = getRhymeSuffix(textB);
+  if (!suffixA || !suffixB) return false;
+  if (suffixA === suffixB) return true;
+  const madPair = new Set(['ين', 'ون']);
+  return madPair.has(suffixA) && madPair.has(suffixB);
 }

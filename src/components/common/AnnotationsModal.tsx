@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Bookmark, ExternalLink, Highlighter, Pencil, Save, Trash2, X } from 'lucide-react';
 import { db } from '../../db';
-import type { AnnotationTargetType, HighlightColor } from '../../types/library';
+import type { AnnotationTargetType, HighlightColor } from '../../types/annotations';
 
 interface AnnotationsModalProps {
   isOpen: boolean;
@@ -123,8 +123,10 @@ export function AnnotationsModal({
                     <span className="inline-block rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-emerald-800">
                       {bm.target_type === 'quran' ? 'Mushaf' : 'Kitab'}
                     </span>
-                    <h3 className="mt-1 truncate text-sm font-bold text-slate-900">{bm.title}</h3>
-                    <p className="truncate text-xs text-slate-600">{bm.subtitle}</p>
+                    <h3 className="mt-1 truncate text-sm font-bold text-slate-900">
+                      {bm.label || bm.target_id}
+                    </h3>
+                    <p className="truncate text-xs text-slate-600">Hal {bm.page_number}</p>
                   </div>
                   <button
                     type="button"
@@ -139,9 +141,11 @@ export function AnnotationsModal({
                   type="button"
                   onClick={() => {
                     if (bm.target_type === 'quran') {
-                      onNavigateQuran(bm.surah_number, bm.page_number);
-                    } else if (bm.book_id) {
-                      onNavigateBook(bm.book_id, bm.page_number);
+                      const surahNum = Number(bm.target_id.split(':')[0]);
+                      onNavigateQuran(Number.isFinite(surahNum) ? surahNum : undefined, bm.page_number);
+                    } else {
+                      const bookId = bm.target_id.split(':')[0];
+                      if (bookId) onNavigateBook(bookId, bm.page_number);
                     }
                     onClose();
                   }}
@@ -168,7 +172,7 @@ export function AnnotationsModal({
                         {hl.target_type === 'quran' ? 'Mushaf' : 'Kitab'} · {hl.target_id}
                       </span>
                     </div>
-                    <p className="mt-1 text-xs text-slate-800">{hl.excerpt}</p>
+                    <p className="mt-1 text-xs text-slate-800">{hl.quote_text}</p>
                     {hl.note && editingNoteId !== hl.id && (
                       <p className="mt-1.5 rounded-lg bg-white p-2 text-[11px] italic text-slate-600">
                         Catatan: {hl.note}
@@ -221,9 +225,11 @@ export function AnnotationsModal({
                   type="button"
                   onClick={() => {
                     if (hl.target_type === 'quran') {
-                      onNavigateQuran(hl.surah_number, hl.page_number);
-                    } else if (hl.book_id) {
-                      onNavigateBook(hl.book_id, hl.page_number);
+                      const surahNum = Number(hl.target_id.split(':')[0]);
+                      onNavigateQuran(Number.isFinite(surahNum) ? surahNum : undefined, hl.page_number);
+                    } else {
+                      const bookId = hl.target_id.split(':')[0];
+                      if (bookId) onNavigateBook(bookId, hl.page_number);
                     }
                     onClose();
                   }}
