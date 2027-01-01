@@ -1,4 +1,5 @@
 import { db } from './schema';
+import { removeBookFromFts } from '../services/ftsEngine';
 
 export { db };
 export { ensureDatabaseSeeded, DEFAULT_PREFERENCES } from './seed';
@@ -34,6 +35,7 @@ export async function deleteDownloadedBook(bookId: string): Promise<void> {
     await db.book_contents.where('book_id').equals(bookId).delete();
     await db.books.update(bookId, { is_downloaded: 0 });
   });
+  removeBookFromFts(bookId);
 }
 
 export async function clearSearchHistory(): Promise<void> {

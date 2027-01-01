@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   ArrowLeft,
@@ -12,8 +12,16 @@ import {
 } from 'lucide-react';
 import { db } from '../db';
 import type { SearchResultItem } from '../types/library';
-import { searchIbarat } from '../services/searchEngine';
-import { shareQuoteCard } from '../services/shareCard';
+import {
+  isFtsIndexEmpty,
+  searchIbarat,
+  syncFtsIndexFromDb,
+  type IbaratSearchHit,
+} from '../services/ftsEngine';
+import { formatShareText, shareQuoteCard } from '../services/shareCanvas';
+import { nowUtcIso } from '../utils/date';
+
+const MAX_SEARCH_HISTORY = 50;
 
 interface SearchIbaratProps {
   initialQuery?: string;
@@ -23,13 +31,39 @@ interface SearchIbaratProps {
 }
 
 function openWhatsAppShare(item: SearchResultItem): void {
-  const text = [
-    item.text_arabic,
-    '',
-    `"${item.translation_id}"`,
-    `— ${item.title} (${item.subtitle})`,
-  ].join('\n');
+  const text = formatShareText({
+    textArabic: item.text_arabic,
+    translationId: item.translation_id,
+    referenceLabel: `${item.title} (${item.subtitle})`,
+  });
   window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
+}
+
+async function saveSearchHistory(query: string, scope: string): Promise<void> {
+  const latest = await db.search_history.orderBy('searched_at').reverse().first();
+  if (latest && latest.query.toLowerCase() === query.toLowerCase() && latest.scope === scope) {
+    return;
+  }
+
+  await db.search_history.add({
+    query,
+    scope,
+    searched_at: nowUtcIso(),
+  });
+
+  const count = await db.search_history.count();
+  if (count > MAX_SEARCH_HISTORY) {
+    const oldest = await db.search_history
+      .orderBy('searched_at')
+      .limit(count - MAX_SEARCH_HISTORY)
+      .toArray();
+    const idsToDelete = oldest
+      .map((item) => item.id)
+      .filter((id): id is number => typeof id === 'number');
+    if (idsToDelete.length > 0) {
+      await db.search_history.bulkDelete(idsToDelete);
+    }
+  }
 }
 
 export function SearchIbarat({
@@ -41,6 +75,7 @@ export function SearchIbarat({
   const [query, setQuery] = useState(initialQuery);
   const [scope, setScope] = useState('all');
   const [results, setResults] = useState<SearchResultItem[]>([]);
+  const [totalMatches, setTotalMatches] = useState(0);
   const [hasSearched, setHasSearched] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -51,25 +86,93 @@ export function SearchIbarat({
   const lastInitialRef = useRef<string | null>(null);
 
   const books = useLiveQuery(() => db.books.where('is_downloaded').equals(1).toArray(), []) ?? [];
+  const allBooks = useLiveQuery(() => db.books.toArray(), []) ?? [];
   const history =
     useLiveQuery(() => db.search_history.orderBy('searched_at').reverse().limit(6).toArray(), []) ??
     [];
 
-  const runSearch = useCallback(async (text: string, targetScope: string) => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    setIsSearching(true);
-    setErrorMsg(null);
-    try {
-      const list = await searchIbarat(trimmed, targetScope, true);
-      setResults(list);
-      setHasSearched(true);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal menjalankan pencarian offline.');
-    } finally {
-      setIsSearching(false);
+  const bookTitleMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of allBooks) {
+      map.set(b.book_id, b.title);
+    }
+    return map;
+  }, [allBooks]);
+
+  const mapHitToResult = useCallback(
+    (hit: IbaratSearchHit): SearchResultItem => {
+      if (hit.target_type === 'quran') {
+        return {
+          id: `quran:${hit.source_id}`,
+          target_type: 'quran',
+          surah_number: hit.surah_number,
+          ayah_number: hit.ayah_number,
+          page_number: hit.page_number,
+          title: hit.chapter_title,
+          subtitle: `QS ${hit.source_id} · Hal ${hit.page_number}`,
+          text_arabic: hit.text_arabic,
+          translation_id: hit.translation_id,
+        };
+      }
+      const bookTitle = (hit.book_id && bookTitleMap.get(hit.book_id)) || hit.book_id || 'Kitab';
+      return {
+        id: `book:${hit.source_id}`,
+        target_type: 'book',
+        book_id: hit.book_id,
+        page_number: hit.page_number,
+        title: bookTitle,
+        subtitle: `${hit.chapter_title} · Hal ${hit.page_number}`,
+        text_arabic: hit.text_arabic,
+        translation_id: hit.translation_id,
+      };
+    },
+    [bookTitleMap],
+  );
+
+  useEffect(() => {
+    if (isFtsIndexEmpty()) {
+      void syncFtsIndexFromDb().catch(() => undefined);
     }
   }, []);
+
+  const runSearch = useCallback(
+    async (text: string, targetScope: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      setIsSearching(true);
+      setErrorMsg(null);
+      try {
+        if (isFtsIndexEmpty()) {
+          await syncFtsIndexFromDb();
+        }
+        const searchRes = searchIbarat(trimmed, { scope: targetScope, limit: 30 });
+        if (searchRes.rejectedReason === 'TOO_SHORT') {
+          setResults([]);
+          setTotalMatches(0);
+          setHasSearched(false);
+          setErrorMsg('Masukkan minimal 2 karakter untuk mencari ibarat.');
+          return;
+        }
+        if (searchRes.rejectedReason === 'EMPTY') {
+          setResults([]);
+          setTotalMatches(0);
+          setHasSearched(false);
+          return;
+        }
+
+        const mapped = searchRes.hits.map(mapHitToResult);
+        setResults(mapped);
+        setTotalMatches(searchRes.total);
+        setHasSearched(true);
+        await saveSearchHistory(trimmed, targetScope);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Gagal menjalankan pencarian offline.');
+      } finally {
+        setIsSearching(false);
+      }
+    },
+    [mapHitToResult],
+  );
 
   useEffect(() => {
     const trimmed = initialQuery.trim();
@@ -89,6 +192,7 @@ export function SearchIbarat({
   const handleClear = () => {
     setQuery('');
     setResults([]);
+    setTotalMatches(0);
     setHasSearched(false);
     setErrorMsg(null);
   };
@@ -114,6 +218,7 @@ export function SearchIbarat({
     <div className="space-y-4 p-4 pb-24">
       <div className="flex items-center justify-between gap-2">
         <button
+          type="button"
           onClick={onBack}
           aria-label="Kembali"
           className="rounded-xl border border-slate-300 bg-white p-2"
@@ -122,6 +227,7 @@ export function SearchIbarat({
         </button>
         <h1 className="flex-1 text-base font-bold text-slate-900">Cari Ibarat (Offline)</h1>
         <button
+          type="button"
           onClick={() => onOpenAskAI(query)}
           className="flex items-center gap-1 rounded-xl bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
         >
@@ -156,7 +262,7 @@ export function SearchIbarat({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Ketik kata Arab / Indonesia (mis. kematian, niat)..."
+            placeholder="Ketik kata Arab / Indonesia (mis. sholat, niat)..."
             className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-8 text-sm"
           />
           {query && (
@@ -223,7 +329,10 @@ export function SearchIbarat({
       )}
 
       {!isSearching && hasSearched && (
-        <p className="text-xs font-semibold text-emerald-800">{results.length} ibarat ditemukan</p>
+        <p className="text-xs font-semibold text-emerald-800">
+          {totalMatches} ibarat ditemukan
+          {totalMatches > results.length ? ` (menampilkan ${results.length} teratas)` : ''}
+        </p>
       )}
 
       {!isSearching && hasSearched && results.length === 0 && (

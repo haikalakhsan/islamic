@@ -2,7 +2,12 @@ import { db } from '../db';
 import type { RagCitation, RagResponse } from '../types/ai';
 import type { SearchScope } from '../types/library';
 import type { AiProvider } from '../types/preferences';
-import { searchIbarat, type IbaratSearchHit } from './ftsEngine';
+import {
+  isFtsIndexEmpty,
+  searchIbarat,
+  syncFtsIndexFromDb,
+  type IbaratSearchHit,
+} from './ftsEngine';
 import { callLlmJson } from './llmClient';
 
 const MAX_CONTEXT_CHUNKS = 5;
@@ -10,10 +15,10 @@ const MAX_CONTEXT_CHARS = 5_200; // konservatif ~1.500 token untuk batas TPM fre
 const MIN_RELEVANCE_SCORE = 0.5;
 
 const SYSTEM_PROMPT = [
-  'Anda adalah asisten ringkasan referensi kitab kuning dan Al-Qur\'an berbahasa Indonesia.',
+  "Anda adalah asisten ringkasan referensi kitab kuning dan Al-Qur'an berbahasa Indonesia.",
   'ATURAN KETAT:',
   '1. Jawab HANYA berdasarkan potongan rujukan bernomor ID yang diberikan pada pesan pengguna.',
-  '2. DILARANG menulis ulang, mengutip, atau memodifikasi teks Arab maupun ayat Al-Qur\'an.',
+  "2. DILARANG menulis ulang, mengutip, atau memodifikasi teks Arab maupun ayat Al-Qur'an.",
   '3. Kembalikan JSON valid saja dengan struktur: {"summary_id": "ringkasan bahasa Indonesia", "used_source_ids": ["id1", "id2"]}.',
   '4. Jika konteks tidak cukup menjawab pertanyaan, jelaskan secara singkat bahwa referensi terunduh tidak membahasnya dan kembalikan used_source_ids kosong.',
 ].join('\n');
@@ -83,6 +88,10 @@ function selectWithinTokenBudget(citations: ReadonlyArray<RagCitation>): RagCita
 }
 
 export async function askKitabWithLocalRag(params: AskKitabParams): Promise<RagResponse> {
+  if (isFtsIndexEmpty()) {
+    await syncFtsIndexFromDb();
+  }
+
   const searchResult = searchIbarat(params.question, {
     scope: params.scope ?? 'all',
     limit: MAX_CONTEXT_CHUNKS,
@@ -122,10 +131,7 @@ export async function askKitabWithLocalRag(params: AskKitabParams): Promise<RagR
   }
 
   const contextBlock = contextCitations
-    .map(
-      (c) =>
-        `ID: ${c.source_id}\nSumber: ${c.title_label}\nTerjemahan: ${c.translation_id}`,
-    )
+    .map((c) => `ID: ${c.source_id}\nSumber: ${c.title_label}\nTerjemahan: ${c.translation_id}`)
     .join('\n\n---\n\n');
 
   const userPrompt = `Pertanyaan: ${params.question.trim()}\n\nPotongan Rujukan Lokal:\n${contextBlock}`;

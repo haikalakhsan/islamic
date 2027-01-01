@@ -53,5 +53,5 @@ export interface SearchResultItem {
   surah_number?: number;
   ayah_number?: number;
   book_id?: string;
-  score: number;
+  score?: number;
 }

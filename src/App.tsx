@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Capacitor } from '@capacitor/core';
 import { LocalNotifications } from '@capacitor/local-notifications';
@@ -14,8 +14,12 @@ import { db, DEFAULT_PREFERENCES, ensureDatabaseSeeded } from './db';
 import type { SearchResultItem } from './types/library';
 import type { UserPreferences } from './types/preferences';
 import { usePrayerTimes } from './hooks/usePrayerTimes';
+import {
+  requestNotificationPermission,
+  rescheduleAlarmsFromCache,
+} from './services/alarm';
 import { applyPauseShift } from './services/srsEngine';
-import { getLocalDateString } from './utils/date';
+import { getLocalDateString, nowUtcIso } from './utils/date';
 import { Dashboard } from './pages/Dashboard';
 import { QuranReader } from './pages/QuranReader';
 import { QuizArena } from './pages/QuizArena';
@@ -24,7 +28,13 @@ import { Library } from './pages/Library';
 import { BookReader } from './pages/BookReader';
 import { SearchIbarat } from './pages/SearchIbarat';
 import { AskBookAI } from './pages/AskBookAI';
-import { AdminImporter } from './pages/AdminImporter';
+
+const ENABLE_ADMIN = import.meta.env.VITE_ENABLE_ADMIN === 'true';
+const LazyAdminImporter = ENABLE_ADMIN
+  ? lazy(() =>
+    import('./pages/AdminImporter').then((m) => ({ default: m.AdminImporter })),
+  )
+  : null;
 
 type Tab = 'home' | 'mushaf' | 'library' | 'quiz' | 'settings';
 type SubView =
@@ -59,7 +69,8 @@ export function App() {
   const [ready, setReady] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
   const [quranJump, setQuranJump] = useState<{ surah?: number; page?: number | null }>({});
-  const [onboardingStep, setOnboardingStep] = useState<1 | 2 | 3>(1);
+  const [onboardingStep, setOnboardingStep] = useState<1 | 2 | 3 | 4>(1);
+  const [notifFeedback, setNotifFeedback] = useState<string | null>(null);
 
   const pendingRebuildRef = useRef(false);
 
@@ -81,6 +92,9 @@ export function App() {
         });
       }
       setReady(true);
+      if (Capacitor.isNativePlatform()) {
+        void rescheduleAlarmsFromCache().catch(() => undefined);
+      }
     } catch (err) {
       setInitError(err instanceof Error ? err.message : 'Gagal memuat basis data lokal IndexedDB.');
     }
@@ -105,7 +119,7 @@ export function App() {
 
     void LocalNotifications.addListener('localNotificationActionPerformed', (action) => {
       const route = extractExtraRoute(action.notification.extra);
-      if (route === '/quiz') {
+      if (route === '/quiz' || route === '/quiz/session') {
         setSubViewStack([]);
         setTab('quiz');
       }
@@ -115,8 +129,16 @@ export function App() {
       };
     });
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void rescheduleAlarmsFromCache().catch(() => undefined);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
     return () => {
       cleanup?.();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, []);
 
@@ -134,10 +156,10 @@ export function App() {
       const inScope =
         prefs.hifz_scope.ids.length > 0
           ? allVerses.filter((v) =>
-              prefs.hifz_scope.type === 'juz'
-                ? prefs.hifz_scope.ids.includes(v.juz_number)
-                : prefs.hifz_scope.ids.includes(v.surah_number)
-            )
+            prefs.hifz_scope.type === 'juz'
+              ? prefs.hifz_scope.ids.includes(v.juz_number)
+              : prefs.hifz_scope.ids.includes(v.surah_number),
+          )
           : allVerses;
       const progMap = new Map(allProgress.map((p) => [p.verse_key, p]));
 
@@ -155,7 +177,7 @@ export function App() {
       const introducedToday = allProgress.filter((p) => p.introduced_date === today).length;
       const remainingNew = Math.min(
         unstartedInScope,
-        Math.max(0, prefs.daily_new_limit - introducedToday)
+        Math.max(0, prefs.daily_new_limit - introducedToday),
       );
       return Math.min(prefs.daily_target_questions, due + remainingNew);
     }, [
@@ -167,11 +189,15 @@ export function App() {
     ]) ?? 0;
 
   const updatePrefs = async (next: UserPreferences, rebuildPrayer = false) => {
-    await db.preferences.put({ key: 'user_preferences', value: next });
+    const stamped: UserPreferences = {
+      ...next,
+      updated_at: nowUtcIso(),
+    };
+    await db.preferences.put({ key: 'user_preferences', value: stamped });
     if (rebuildPrayer) {
       pendingRebuildRef.current = true;
     }
-    setPrefs(next);
+    setPrefs(stamped);
   };
 
   const togglePauseMode = async () => {
@@ -184,7 +210,7 @@ export function App() {
           active_pause_session_id: createUuid(),
           pause_started_date: today,
         },
-        true
+        true,
       );
       return;
     }
@@ -194,6 +220,7 @@ export function App() {
       is_pause_mode: false,
       active_pause_session_id: null,
       pause_started_date: null,
+      updated_at: nowUtcIso(),
     };
 
     await db.transaction('rw', db.hifz_progress, db.preferences, async () => {
@@ -203,7 +230,7 @@ export function App() {
           allProgress,
           prefs.active_pause_session_id,
           prefs.pause_started_date,
-          today
+          today,
         );
         await db.hifz_progress.bulkPut(shifted);
       }
@@ -215,6 +242,7 @@ export function App() {
   };
 
   const pushSubView = (view: Exclude<SubView, { type: 'none' }>) => {
+    if (view.type === 'admin' && !ENABLE_ADMIN) return;
     setSubViewStack((prev) => [...prev, view]);
   };
 
@@ -235,6 +263,22 @@ export function App() {
   const switchTab = (nextTab: Tab) => {
     setSubViewStack([]);
     setTab(nextTab);
+  };
+
+  const handleRequestNotifications = async () => {
+    try {
+      const granted = await requestNotificationPermission();
+      setNotifFeedback(
+        granted
+          ? 'Notifikasi aktif. Anda dapat mengatur jadwal adzan & kuis mikro di Setelan.'
+          : 'Izin notifikasi belum aktif. Anda bisa mengaktifkannya nanti di Setelan.',
+      );
+      if (granted && Capacitor.isNativePlatform()) {
+        await rescheduleAlarmsFromCache().catch(() => undefined);
+      }
+    } catch {
+      setNotifFeedback('Gagal meminta izin notifikasi pada perangkat ini.');
+    }
   };
 
   const activeSubView: SubView =
@@ -262,8 +306,8 @@ export function App() {
   }
 
   return (
-    <div className="mx-auto min-h-screen max-w-md bg-slate-50">
-      {/* Onboarding Bertahap */}
+    <div data-theme={prefs.theme} className="mx-auto min-h-screen max-w-md bg-slate-50">
+      {/* Onboarding 4 Langkah */}
       {!prefs.onboarding_completed && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <div className="w-full max-w-sm space-y-4 rounded-3xl bg-white p-5 shadow-2xl">
@@ -272,7 +316,7 @@ export function App() {
                 Selamat Datang di Hifz &amp; Kitab
               </h2>
               <span className="text-[11px] font-semibold text-slate-400">
-                {onboardingStep} / 3
+                {onboardingStep} / 4
               </span>
             </div>
 
@@ -289,13 +333,14 @@ export function App() {
                     void updatePrefs(
                       {
                         ...prefs,
+                        location_mode: 'city',
                         city_id: found.id,
                         city_name: found.name,
                         lat: found.lat,
                         lng: found.lng,
                         timezone: found.timezone,
                       },
-                      true
+                      true,
                     );
                   }}
                   className="w-full rounded-xl border border-slate-300 p-2.5 text-sm"
@@ -359,24 +404,59 @@ export function App() {
 
             {onboardingStep === 3 && (
               <div className="space-y-3">
+                <p className="text-xs text-slate-600">
+                  Aktifkan notifikasi untuk pengingat waktu adzan dan kuis mikro (Android 13+ dan
+                  izin Alarm Tepat Waktu pada Android 14+ bila diperlukan).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleRequestNotifications()}
+                  className="w-full rounded-xl bg-emerald-100 py-2.5 text-xs font-semibold text-emerald-900"
+                >
+                  Aktifkan Notifikasi
+                </button>
+                {notifFeedback && (
+                  <p className="text-[11px] leading-relaxed text-slate-600">{notifFeedback}</p>
+                )}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOnboardingStep(2)}
+                    className="rounded-xl border border-slate-300 px-4 py-3 text-xs font-semibold text-slate-700"
+                  >
+                    Kembali
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOnboardingStep(4)}
+                    className="flex-1 rounded-xl bg-emerald-700 py-3 text-xs font-semibold text-white"
+                  >
+                    Lanjut
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {onboardingStep === 4 && (
+              <div className="space-y-3">
                 <ul className="space-y-2 text-xs leading-relaxed text-slate-700">
                   <li>
-                    • <strong>Offline-First:</strong> Jadwal Sholat, Mushaf, &amp; Kitab tersimpan
+                    <strong>Offline-First:</strong> Jadwal Sholat, Mushaf, &amp; Kitab tersimpan
                     lokal tanpa login dan tanpa server.
                   </li>
                   <li>
-                    • <strong>Mode Hifz &amp; SRS:</strong> Blur ayat untuk setoran, plus murojaah
-                    harian terstruktur.
+                    <strong>Mode Hifz &amp; SRS:</strong> Blur ayat untuk setoran, plus murojaah
+                    harian terstruktur dengan Pause Mode.
                   </li>
                   <li>
-                    • <strong>Cari Ibarat &amp; Tanya AI:</strong> Cari teks Arab/Indonesia di kitab,
+                    <strong>Cari Ibarat &amp; Tanya AI:</strong> Cari teks Arab/Indonesia di kitab,
                     atau tempel API Key gratis (Gemini/Groq) di Setelan untuk ringkasan RAG lokal.
                   </li>
                 </ul>
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    onClick={() => setOnboardingStep(2)}
+                    onClick={() => setOnboardingStep(3)}
                     className="rounded-xl border border-slate-300 px-4 py-3 text-xs font-semibold text-slate-700"
                   >
                     Kembali
@@ -428,7 +508,13 @@ export function App() {
         />
       )}
 
-      {activeSubView.type === 'admin' && <AdminImporter onBack={popSubView} />}
+      {activeSubView.type === 'admin' && ENABLE_ADMIN && LazyAdminImporter && (
+        <Suspense
+          fallback={<div className="p-8 text-center text-sm text-slate-500">Memuat importer...</div>}
+        >
+          <LazyAdminImporter onBack={popSubView} />
+        </Suspense>
+      )}
 
       {activeSubView.type === 'none' && (
         <>
@@ -491,9 +577,8 @@ export function App() {
               key={item.id}
               type="button"
               onClick={() => switchTab(item.id)}
-              className={`flex flex-col items-center gap-1 ${
-                active ? 'text-emerald-700' : 'text-slate-500'
-              }`}
+              className={`flex flex-col items-center gap-1 ${active ? 'text-emerald-700' : 'text-slate-500'
+                }`}
             >
               <Icon className="h-5 w-5" />
               {item.label}

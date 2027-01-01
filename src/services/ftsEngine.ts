@@ -1,4 +1,5 @@
 import MiniSearch, { type SearchResult } from 'minisearch';
+import { db } from '../db';
 import type { AnnotationTargetType } from '../types/annotations';
 import type { BookContent, SearchScope } from '../types/library';
 import type { Verse } from '../types/quran';
@@ -6,20 +7,20 @@ import { isArabicText, normalizeArabic, toImlaSearchText } from '../utils/arabic
 import { normalizeIndonesianText, tokenizeIndonesianQuery } from '../utils/textId';
 
 interface FtsDocument {
-  id: string;                         // prefix unik: quran:<verse_key> | book:<BookContent.id>
+  id: string; // prefix unik: quran:<verse_key> | book:<BookContent.id>
   source_id: string;
   target_type: AnnotationTargetType;
-  book_id: string;                    // '' untuk al-quran
-  surah_number: number;               // 0 untuk kitab
-  ayah_number: number;                // 0 untuk kitab
+  book_id: string; // '' untuk al-quran
+  surah_number: number; // 0 untuk kitab
+  ayah_number: number; // 0 untuk kitab
   page_number: number;
   chapter_title: string;
   text_normalized: string;
   text_search_imla: string;
   translation_norm: string;
   chapter_norm: string;
-  text_arabic: string;                // asli bertashkil (display only)
-  translation_id: string;             // asli (display only)
+  text_arabic: string; // asli bertashkil (display only)
+  translation_id: string; // asli (display only)
 }
 
 export interface IbaratSearchHit {
@@ -80,8 +81,8 @@ function verseToDoc(verse: Verse, surahLabel: string): FtsDocument {
     ayah_number: verse.ayah_number,
     page_number: verse.page_number,
     chapter_title: surahLabel,
-    text_normalized: verse.text_normalized,
-    text_search_imla: verse.text_search_imla,
+    text_normalized: verse.text_normalized || normalizeArabic(verse.text_uthmani),
+    text_search_imla: verse.text_search_imla || toImlaSearchText(verse.text_uthmani),
     translation_norm: normalizeIndonesianText(verse.translation_id),
     chapter_norm: normalizeIndonesianText(surahLabel),
     text_arabic: verse.text_uthmani,
@@ -102,13 +103,17 @@ function bookContentToDoc(chunk: BookContent): FtsDocument {
     ayah_number: 0,
     page_number: chunk.page_number,
     chapter_title: titleParts,
-    text_normalized: chunk.text_normalized,
-    text_search_imla: chunk.text_search_imla ?? toImlaSearchText(chunk.text_arabic),
+    text_normalized: chunk.text_normalized || normalizeArabic(chunk.text_arabic),
+    text_search_imla: chunk.text_search_imla || toImlaSearchText(chunk.text_arabic),
     translation_norm: normalizeIndonesianText(chunk.translation_id),
     chapter_norm: normalizeIndonesianText(titleParts),
     text_arabic: chunk.text_arabic,
     translation_id: chunk.translation_id,
   };
+}
+
+export function isFtsIndexEmpty(): boolean {
+  return docMap.size === 0;
 }
 
 export function rebuildFtsIndex(
@@ -235,4 +240,20 @@ export function searchIbarat(
     total: allHits.length,
     hits: allHits.slice(0, limit),
   };
+}
+
+export async function syncFtsIndexFromDb(): Promise<void> {
+  const [surahs, verses, bookContents] = await Promise.all([
+    db.surahs.toArray(),
+    db.verses.toArray(),
+    db.book_contents.toArray(),
+  ]);
+  const surahMap = new Map(
+    surahs.map((s) => [s.surah_number, `${s.name_simple} (${s.name_indonesian})`]),
+  );
+  const verseEntries = verses.map((verse) => ({
+    verse,
+    surahLabel: surahMap.get(verse.surah_number) ?? `Surat ${verse.surah_number}`,
+  }));
+  rebuildFtsIndex(verseEntries, bookContents);
 }

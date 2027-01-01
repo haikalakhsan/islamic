@@ -1,18 +1,28 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { Lightbulb, PauseCircle, Play, Square, Volume2, X } from 'lucide-react';
+import {
+  BarChart3,
+  BookOpenCheck,
+  Lightbulb,
+  PauseCircle,
+  Play,
+  SkipForward,
+  X,
+} from 'lucide-react';
 import { db } from '../db';
+import { AudioPlayer } from '../components/quran/AudioPlayer';
 import type { UserPreferences } from '../types/preferences';
 import { useQuizSession } from '../hooks/useQuizSession';
 import { getLocalDateString } from '../utils/date';
 
-const AUDIO_BASE_URL = 'https://everyayah.com/data/Alafasy_64kbps/';
-
-function resolveAudioUrl(path: string): string {
-  return path.startsWith('http') ? path : `${AUDIO_BASE_URL}${path}`;
+interface QuizArenaProps {
+  prefs: UserPreferences;
+  onOpenProgress?: () => void;
 }
 
-export function QuizArena({ prefs }: { prefs: UserPreferences }) {
+const OPTION_LABELS = ['أ', 'ب', 'ج', 'د'];
+
+export function QuizArena({ prefs, onOpenProgress }: QuizArenaProps) {
   const {
     currentQuestion,
     currentIndex,
@@ -22,17 +32,23 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
     peekVerse,
     startSession,
     submitAnswer,
+    skipQuestion,
     continueAfterPeek,
   } = useQuizSession(prefs);
 
   const [sessionActive, setSessionActive] = useState(false);
+  const [isFreePractice, setIsFreePractice] = useState(false);
   const [hintUsed, setHintUsed] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isPlayingAudio, setIsPlayingAudio] = useState(false);
-  const [audioError, setAudioError] = useState<string | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const submittingRef = useRef(false);
 
-  const juzScopeKey = prefs.hifz_scope.ids.join(',');
+  const scopeKey = `${prefs.hifz_scope.type}:${prefs.hifz_scope.ids.join(',')}`;
+
+  const surahs = useLiveQuery(() => db.surahs.toArray(), []) ?? [];
+  const surahNameMap = useMemo(
+    () => new Map(surahs.map((s) => [s.surah_number, s.name_simple])),
+    [surahs]
+  );
 
   const hubStats = useLiveQuery(async () => {
     const today = getLocalDateString(new Date(), prefs.timezone);
@@ -74,7 +90,7 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
       remainingNew,
       inScopeCount: inScope.length,
     };
-  }, [prefs.timezone, juzScopeKey, prefs.daily_new_limit, prefs.daily_target_questions]);
+  }, [prefs.timezone, scopeKey, prefs.daily_new_limit]);
 
   const peekContext = useLiveQuery(async () => {
     if (!peekVerse) return null;
@@ -91,77 +107,97 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
     setHintUsed(false);
   }, [currentQuestion?.targetVerse.verse_key]);
 
+  const handleContinuePeek = useCallback(() => {
+    continueAfterPeek();
+  }, [continueAfterPeek]);
+
   useEffect(() => {
-    setAudioError(null);
-    setIsPlayingAudio(false);
-    return () => {
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current.src = '';
-        audioRef.current = null;
-      }
-    };
-  }, [peekVerse?.verse_key]);
-
-  const stopAudio = () => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
-    }
-    setIsPlayingAudio(false);
-  };
-
-  const togglePeekAudio = () => {
     if (!peekVerse) return;
-    if (isPlayingAudio) {
-      stopAudio();
-      return;
-    }
-
-    setAudioError(null);
-    const url = resolveAudioUrl(peekVerse.audio_url_path);
-    const audio = new Audio(url);
-    audioRef.current = audio;
-
-    audio.onended = () => setIsPlayingAudio(false);
-    audio.onerror = () => {
-      setIsPlayingAudio(false);
-      setAudioError('Audio gagal dimuat (memerlukan koneksi internet untuk stream ayat ini).');
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') handleContinuePeek();
     };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [peekVerse, handleContinuePeek]);
 
-    setIsPlayingAudio(true);
-    void audio.play().catch(() => {
-      setIsPlayingAudio(false);
-      setAudioError('Audio tidak dapat diputar otomatis di perangkat ini.');
-    });
-  };
-
-  const handleStart = async () => {
+  const handleStart = async (freePractice = false) => {
+    submittingRef.current = false;
     setHintUsed(false);
     setIsSubmitting(false);
-    stopAudio();
-    await startSession();
+    setIsFreePractice(freePractice);
+    await startSession({ freePractice });
     setSessionActive(true);
   };
 
   const handleExitToHub = () => {
-    stopAudio();
+    submittingRef.current = false;
     setHintUsed(false);
     setIsSubmitting(false);
+    setIsFreePractice(false);
     setSessionActive(false);
   };
 
+  const handleSelectOption = async (verseKey: string) => {
+    if (peekVerse || submittingRef.current) return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    try {
+      await submitAnswer(verseKey, hintUsed);
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSkip = async () => {
+    if (peekVerse || submittingRef.current) return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    try {
+      await skipQuestion();
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
+    }
+  };
+
+  const scopeLabel = useMemo(() => {
+    if (prefs.hifz_scope.ids.length === 0) return 'Belum dipilih';
+    if (prefs.hifz_scope.type === 'juz') {
+      return `Juz ${prefs.hifz_scope.ids.join(', ')}`;
+    }
+    const names = prefs.hifz_scope.ids.map(
+      (id) => surahNameMap.get(id) ?? `Surat ${id}`
+    );
+    return names.join(', ');
+  }, [prefs.hifz_scope, surahNameMap]);
+
+  const fontScale = prefs.arabic_font_scale || 1;
+
   if (!sessionActive) {
+    const inScopeCount = hubStats?.inScopeCount ?? 0;
     return (
       <div className="space-y-4 p-4 pb-24">
-        <h1 className="text-lg font-bold text-slate-900">Hub Kuis Hafalan (SRS)</h1>
+        <div className="flex items-center justify-between gap-2">
+          <h1 className="text-lg font-bold text-slate-900">Hub Kuis Hafalan (SRS)</h1>
+          {onOpenProgress && (
+            <button
+              type="button"
+              onClick={onOpenProgress}
+              className="flex items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-800"
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              Progres
+            </button>
+          )}
+        </div>
 
         {prefs.is_pause_mode && (
           <div className="flex items-start gap-2 rounded-2xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
             <PauseCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
             <p>
-              Pause Mode sedang aktif. Anda tetap bisa latihan manual; ayat yang dilatih akan
-              memperbarui tanggal review terakhir tanpa menggeser jadwal lain saat jeda berakhir.
+              Pause Mode sedang aktif. Ayat yang tetap dilatih akan memperbarui tanggal review
+              terakhir agar tidak ikut digeser saat jeda berakhir.
             </p>
           </div>
         )}
@@ -183,10 +219,8 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
 
         <div className="space-y-1.5 rounded-2xl border border-slate-200 bg-white p-4 text-xs text-slate-600">
           <p>
-            <span className="font-semibold text-slate-800">Cakupan aktif:</span>{' '}
-            {prefs.hifz_scope.type === 'juz' ? 'Juz' : 'Surat'}{' '}
-            {prefs.hifz_scope.ids.length > 0 ? prefs.hifz_scope.ids.join(', ') : 'Belum dipilih'} (
-            {hubStats?.inScopeCount ?? 0} ayat tersedia)
+            <span className="font-semibold text-slate-800">Cakupan aktif:</span> {scopeLabel} (
+            {inScopeCount} ayat tersedia)
           </p>
           <p>
             <span className="font-semibold text-slate-800">Target per sesi:</span>{' '}
@@ -196,14 +230,27 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleStart()}
-          className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-700 py-3.5 text-sm font-semibold text-white hover:bg-emerald-800"
-        >
-          <Play className="h-4 w-4" />
-          Mulai Sesi Murojaah (~90 dtk)
-        </button>
+        <div className="space-y-2">
+          <button
+            type="button"
+            disabled={inScopeCount === 0}
+            onClick={() => void handleStart(false)}
+            className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-700 py-3.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+          >
+            <Play className="h-4 w-4" />
+            Mulai Sesi Murojaah (~90 dtk)
+          </button>
+
+          <button
+            type="button"
+            disabled={inScopeCount === 0}
+            onClick={() => void handleStart(true)}
+            className="flex w-full items-center justify-center gap-2 rounded-2xl border border-slate-300 bg-white py-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <BookOpenCheck className="h-4 w-4" />
+            Latihan Bebas (tanpa ubah interval jatuh tempo)
+          </button>
+        </div>
       </div>
     );
   }
@@ -213,12 +260,13 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
       <div className="space-y-4 p-6 text-center">
         <h2 className="text-2xl font-bold text-emerald-800">Sesi Selesai</h2>
         <p className="text-sm text-slate-600">
-          Skor sesi ini: {correctCount} / {total} ayat benar.
+          Skor {isFreePractice ? 'latihan bebas' : 'sesi murojaah'}: {correctCount} / {total} ayat
+          benar.
         </p>
         <div className="flex flex-col gap-2">
           <button
             type="button"
-            onClick={() => void handleStart()}
+            onClick={() => void handleStart(isFreePractice)}
             className="rounded-xl bg-emerald-700 px-6 py-3 text-sm font-semibold text-white"
           >
             Mulai Sesi Berikutnya
@@ -241,18 +289,31 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
         <p className="text-sm text-slate-600">
           Tidak ada ayat jatuh tempo atau kuota ayat baru hari ini sudah terpenuhi.
         </p>
-        <button
-          type="button"
-          onClick={handleExitToHub}
-          className="rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-xs font-semibold text-slate-700"
-        >
-          Kembali ke Hub Kuis
-        </button>
+        <div className="flex flex-col gap-2">
+          <button
+            type="button"
+            disabled={(hubStats?.inScopeCount ?? 0) === 0}
+            onClick={() => void handleStart(true)}
+            className="rounded-xl bg-emerald-700 px-5 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
+          >
+            Coba Latihan Bebas
+          </button>
+          <button
+            type="button"
+            onClick={handleExitToHub}
+            className="rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-xs font-semibold text-slate-700"
+          >
+            Kembali ke Hub Kuis
+          </button>
+        </div>
       </div>
     );
   }
 
   const optionsLocked = Boolean(peekVerse) || isSubmitting;
+  const peekSurahName = peekVerse
+    ? (surahNameMap.get(peekVerse.surah_number) ?? `Surat ${peekVerse.surah_number}`)
+    : '';
 
   return (
     <div className="space-y-4 p-4 pb-28">
@@ -265,18 +326,31 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
         >
           <X className="h-4 w-4" />
         </button>
-        <span>
+        <span className="text-xs font-semibold">
           Soal {currentIndex + 1} / {total}
+          {isFreePractice ? ' · Latihan Bebas' : ''}
         </span>
-        <button
-          type="button"
-          disabled={optionsLocked}
-          onClick={() => setHintUsed(true)}
-          className="flex items-center gap-1 rounded-lg bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-800 disabled:opacity-50"
-        >
-          <Lightbulb className="h-3.5 w-3.5" />
-          Petunjuk
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={optionsLocked}
+            onClick={() => setHintUsed(true)}
+            className="flex items-center gap-1 rounded-lg bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-800 disabled:opacity-50"
+          >
+            <Lightbulb className="h-3.5 w-3.5" />
+            Petunjuk
+          </button>
+          <button
+            type="button"
+            disabled={optionsLocked}
+            onClick={() => void handleSkip()}
+            title="Lewati soal (dicatat belum hafal)"
+            className="flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 disabled:opacity-50"
+          >
+            <SkipForward className="h-3.5 w-3.5" />
+            Lewati
+          </button>
+        </div>
       </div>
 
       <div className="rounded-2xl border border-slate-200 bg-white p-4">
@@ -286,7 +360,11 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
             {currentQuestion.promptHeader}
           </p>
         ) : (
-          <div dir="rtl" className="font-quran space-y-2 text-right text-2xl leading-[2.2]">
+          <div
+            dir="rtl"
+            style={{ fontSize: `${1.5 * fontScale}rem` }}
+            className="font-quran space-y-2 text-right leading-[2.2]"
+          >
             {currentQuestion.promptVerses.map((pv) => (
               <p key={pv.verse_key}>{pv.text_uthmani}</p>
             ))}
@@ -300,65 +378,70 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
       </div>
 
       <div className="space-y-2">
-        {currentQuestion.options.map((opt) => (
+        {currentQuestion.options.map((opt, idx) => (
           <button
             key={opt.verse_key}
             type="button"
             dir="rtl"
             disabled={optionsLocked}
-            onClick={() => {
-              if (optionsLocked) return;
-              setIsSubmitting(true);
-              void submitAnswer(opt.verse_key, hintUsed).finally(() => setIsSubmitting(false));
-            }}
-            className="font-quran w-full rounded-2xl border border-slate-200 bg-white p-4 text-right text-xl leading-[2.2] hover:border-emerald-500 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60"
+            onClick={() => void handleSelectOption(opt.verse_key)}
+            className="flex w-full items-start gap-2.5 rounded-2xl border border-slate-200 bg-white p-4 text-right hover:border-emerald-500 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            {opt.text_uthmani}
+            <span className="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-bold text-slate-700">
+              {OPTION_LABELS[idx] ?? idx + 1}
+            </span>
+            <span
+              style={{ fontSize: `${1.25 * fontScale}rem` }}
+              className="font-quran flex-1 leading-[2.2]"
+            >
+              {opt.text_uthmani}
+            </span>
           </button>
         ))}
       </div>
 
       {peekVerse && (
-        <div className="fixed inset-x-0 bottom-0 z-50 mx-auto max-h-[75vh] max-w-md overflow-y-auto rounded-t-3xl border-t border-red-200 bg-red-50 p-5 shadow-2xl">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Contextual Peek ${peekSurahName} ${peekVerse.verse_key}`}
+          className="fixed inset-x-0 bottom-0 z-50 mx-auto max-h-[75vh] max-w-md overflow-y-auto rounded-t-3xl border-t border-red-200 bg-red-50 p-5 shadow-2xl"
+        >
           <div className="mb-2 flex items-center justify-between gap-2">
             <p className="text-xs font-semibold text-red-800">
-              Contextual Peek ({peekVerse.verse_key})
+              Contextual Peek · QS. {peekSurahName} ({peekVerse.verse_key})
             </p>
-            <button
-              type="button"
-              onClick={togglePeekAudio}
-              className="flex items-center gap-1 rounded-lg bg-red-100 px-2.5 py-1 text-xs font-semibold text-red-900"
-            >
-              {isPlayingAudio ? (
-                <>
-                  <Square className="h-3 w-3" />
-                  Henti
-                </>
-              ) : (
-                <>
-                  <Volume2 className="h-3.5 w-3.5" />
-                  Putar Audio
-                </>
-              )}
-            </button>
+            <AudioPlayer
+              audioUrlPath={peekVerse.audio_url_path}
+              label="Putar Audio"
+              compact={false}
+              className="border-red-200 bg-red-100 text-red-900 hover:bg-red-200"
+            />
           </div>
 
-          {audioError && <p className="mb-2 text-[11px] text-red-700">{audioError}</p>}
-
-          <div className="space-y-2 rounded-2xl bg-white/80 p-3">
+          <div className="space-y-2 rounded-2xl bg-white/85 p-3">
             {peekContext?.prevVerse && (
-              <p dir="rtl" className="font-quran text-right text-lg leading-[2.1] text-slate-500">
+              <p
+                dir="rtl"
+                style={{ fontSize: `${1.125 * fontScale}rem` }}
+                className="font-quran text-right leading-[2.1] text-slate-500"
+              >
                 {peekContext.prevVerse.text_uthmani}
               </p>
             )}
             <p
               dir="rtl"
-              className="font-quran rounded-xl bg-red-100/80 px-2 py-1 text-right text-2xl leading-[2.2] text-red-950"
+              style={{ fontSize: `${1.45 * fontScale}rem` }}
+              className="font-quran rounded-xl bg-red-100/80 px-2 py-1 text-right leading-[2.2] text-red-950"
             >
               {peekVerse.text_uthmani}
             </p>
             {peekContext?.nextVerse && (
-              <p dir="rtl" className="font-quran text-right text-lg leading-[2.1] text-slate-500">
+              <p
+                dir="rtl"
+                style={{ fontSize: `${1.125 * fontScale}rem` }}
+                className="font-quran text-right leading-[2.1] text-slate-500"
+              >
                 {peekContext.nextVerse.text_uthmani}
               </p>
             )}
@@ -367,10 +450,7 @@ export function QuizArena({ prefs }: { prefs: UserPreferences }) {
           <p className="my-3 text-xs leading-relaxed text-red-900">{peekVerse.translation_id}</p>
           <button
             type="button"
-            onClick={() => {
-              stopAudio();
-              continueAfterPeek();
-            }}
+            onClick={handleContinuePeek}
             className="w-full rounded-xl bg-red-700 py-3 text-sm font-semibold text-white"
           >
             Lanjutkan
