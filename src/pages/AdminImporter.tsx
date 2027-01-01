@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { z } from 'zod';
 import {
   ArrowLeft,
   BookOpen,
@@ -14,7 +15,11 @@ import {
 } from 'lucide-react';
 import { db } from '../db';
 import type { Book, BookCategory, BookContent } from '../types/library';
-import { normalizeArabic } from '../utils/arabic';
+import { sha256Hex } from '../services/checksum';
+import { removeBookFromFts, upsertBookIntoFts } from '../services/ftsEngine';
+import { normalizeArabic, toImlaSearchText } from '../utils/arabic';
+import { nowUtcIso } from '../utils/date';
+import { stripAllHtml } from '../utils/sanitize';
 
 interface EditablePage {
   page_number: number;
@@ -23,15 +28,14 @@ interface EditablePage {
   translation_id: string;
 }
 
-interface TesseractWorker {
-  recognize: (image: File) => Promise<{ data: { text: string } }>;
-  terminate: () => Promise<unknown>;
-}
+const ImportedPageSchema = z.object({
+  page_number: z.coerce.number().int().min(1).optional(),
+  chapter_title: z.string().optional(),
+  text_arabic: z.string().optional(),
+  translation_id: z.string().optional(),
+});
 
-interface TesseractModule {
-  createWorker?: (langs?: string) => Promise<TesseractWorker>;
-  recognize?: (image: File, lang: string) => Promise<{ data: { text: string } }>;
-}
+const ImportedBookJsonSchema = z.array(ImportedPageSchema).min(1);
 
 function parseCsvRows(rawInput: string): string[][] {
   const input = rawInput.replace(/^\uFEFF/, '');
@@ -89,8 +93,8 @@ function buildSafeSlug(rawId: string, fallbackTitle: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
-function triggerJsonDownload(filename: string, data: unknown): void {
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+function triggerJsonDownload(filename: string, rawJson: string): void {
+  const blob = new Blob([rawJson], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -98,7 +102,36 @@ function triggerJsonDownload(filename: string, data: unknown): void {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Membangun array BookContent deterministik dengan ID:
+ * `${book_id}:${page_number}:${paragraph_index}` (indeks direset per halaman).
+ */
+function buildBookContentRows(slug: string, validPages: EditablePage[]): BookContent[] {
+  const counterByPage = new Map<number, number>();
+  return validPages.map((p) => {
+    const pageNum = Math.max(1, Math.trunc(p.page_number));
+    const paragraphIdx = (counterByPage.get(pageNum) ?? 0) + 1;
+    counterByPage.set(pageNum, paragraphIdx);
+
+    const cleanArabic = stripAllHtml(p.text_arabic);
+    const cleanTranslation = stripAllHtml(p.translation_id);
+    const cleanChapter = stripAllHtml(p.chapter_title) || `Halaman ${pageNum}`;
+
+    return {
+      id: `${slug}:${pageNum}:${paragraphIdx}`,
+      book_id: slug,
+      page_number: pageNum,
+      paragraph_index: paragraphIdx,
+      chapter_title: cleanChapter,
+      text_arabic: cleanArabic,
+      text_normalized: normalizeArabic(cleanArabic),
+      text_search_imla: toImlaSearchText(cleanArabic),
+      translation_id: cleanTranslation,
+    };
+  });
 }
 
 export function AdminImporter({ onBack }: { onBack: () => void }) {
@@ -107,6 +140,8 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
   const [author, setAuthor] = useState('');
   const [category, setCategory] = useState<BookCategory>('fiqih');
   const [description, setDescription] = useState('');
+  const [license, setLicense] = useState('Domain Publik / Impor Lokal');
+  const [sourceUrl, setSourceUrl] = useState('');
   const [pages, setPages] = useState<EditablePage[]>([
     { page_number: 1, chapter_title: 'Bab 1', text_arabic: '', translation_id: '' },
   ]);
@@ -132,22 +167,18 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
 
       if (lowerName.endsWith('.json')) {
         const parsed: unknown = JSON.parse(raw);
-        if (!Array.isArray(parsed) || parsed.length === 0) {
-          throw new Error('File JSON harus berupa array halaman yang tidak kosong.');
+        const validated = ImportedBookJsonSchema.safeParse(parsed);
+        if (!validated.success) {
+          throw new Error(
+            'Struktur JSON tidak valid. Harus berupa array berisi objek halaman (page_number, chapter_title, text_arabic, translation_id).',
+          );
         }
-        nextPages = parsed.map((entry, idx) => {
-          const item = (typeof entry === 'object' && entry !== null ? entry : {}) as Partial<EditablePage>;
-          const pgNum = Number(item.page_number);
-          return {
-            page_number: Number.isFinite(pgNum) && pgNum > 0 ? pgNum : idx + 1,
-            chapter_title:
-              typeof item.chapter_title === 'string' && item.chapter_title.trim()
-                ? item.chapter_title
-                : `Bab ${idx + 1}`,
-            text_arabic: typeof item.text_arabic === 'string' ? item.text_arabic : '',
-            translation_id: typeof item.translation_id === 'string' ? item.translation_id : '',
-          };
-        });
+        nextPages = validated.data.map((item, idx) => ({
+          page_number: item.page_number ?? idx + 1,
+          chapter_title: stripAllHtml(item.chapter_title ?? '') || `Bab ${idx + 1}`,
+          text_arabic: stripAllHtml(item.text_arabic ?? ''),
+          translation_id: stripAllHtml(item.translation_id ?? ''),
+        }));
       } else if (lowerName.endsWith('.csv')) {
         const rows = parseCsvRows(raw);
         if (rows.length === 0) {
@@ -166,17 +197,17 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
         nextPages = dataRows.map((cols, idx) => {
           const pgNum = Number(cols[0]);
           return {
-            page_number: Number.isFinite(pgNum) && pgNum > 0 ? pgNum : idx + 1,
-            chapter_title: cols[1] || `Bab ${idx + 1}`,
-            text_arabic: cols[2] || '',
-            translation_id: cols[3] || '',
+            page_number: Number.isFinite(pgNum) && pgNum > 0 ? Math.trunc(pgNum) : idx + 1,
+            chapter_title: stripAllHtml(cols[1] ?? '') || `Bab ${idx + 1}`,
+            text_arabic: stripAllHtml(cols[2] ?? ''),
+            translation_id: stripAllHtml(cols[3] ?? ''),
           };
         });
       } else {
         const blocks = raw
           .replace(/^\uFEFF/, '')
           .split(/\r?\n\s*\r?\n/)
-          .map((b) => b.trim())
+          .map((b) => stripAllHtml(b))
           .filter(Boolean);
         if (blocks.length === 0) {
           throw new Error('File teks kosong.');
@@ -190,12 +221,12 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
       }
 
       setPages(nextPages);
-      setStatusMsg(`Berhasil memuat ${nextPages.length} halaman dari ${file.name}.`);
+      setStatusMsg(`Berhasil memuat ${nextPages.length} entri dari ${file.name}.`);
     } catch (err) {
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : 'Format file tidak valid. Gunakan JSON array, CSV, atau TXT.'
+          : 'Format file tidak valid. Gunakan JSON array, CSV, atau TXT.',
       );
     }
   };
@@ -207,24 +238,17 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
 
     setIsOcrRunning(true);
     setErrorMsg(null);
-    setStatusMsg('Menjalankan OCR lokal (tesseract.js)...');
-    let worker: TesseractWorker | null = null;
+    setStatusMsg('Memuat modul OCR eksperimental (tesseract.js)...');
+    let worker: {
+      recognize: (img: File) => Promise<{ data: { text: string } }>;
+      terminate: () => Promise<unknown>;
+    } | null = null;
 
     try {
-      const moduleName = 'tesseract.js';
-      const mod = (await import(/* @vite-ignore */ moduleName)) as Partial<TesseractModule>;
-      let recognizedText = '';
-
-      if (typeof mod.createWorker === 'function') {
-        worker = await mod.createWorker('ara');
-        const result = await worker.recognize(file);
-        recognizedText = result.data.text.trim();
-      } else if (typeof mod.recognize === 'function') {
-        const result = await mod.recognize(file, 'ara');
-        recognizedText = result.data.text.trim();
-      } else {
-        throw new Error('API createWorker/recognize tesseract.js tidak ditemukan.');
-      }
+      const { createWorker } = await import('tesseract.js');
+      worker = await createWorker('ara');
+      const result = await worker.recognize(file);
+      const recognizedText = stripAllHtml(result.data.text);
 
       if (!recognizedText) {
         setStatusMsg('OCR selesai, tetapi tidak ada teks Arab yang terbaca dari gambar.');
@@ -232,19 +256,22 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
         setPages((prev) => [
           ...prev,
           {
-            page_number: prev.length + 1,
-            chapter_title: 'Hasil OCR',
+            page_number:
+              prev.length > 0 ? Math.max(...prev.map((item) => item.page_number)) + 1 : 1,
+            chapter_title: 'Hasil OCR (Perlu Tinjauan)',
             text_arabic: recognizedText,
             translation_id: '',
           },
         ]);
-        setStatusMsg('OCR selesai. Periksa harakat dan lengkapi terjemahan.');
+        setStatusMsg(
+          'OCR selesai. Periksa kembali teks & harakat secara manual sebelum disimpan/diekspor.',
+        );
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       setStatusMsg(null);
       setErrorMsg(
-        `OCR gagal dijalankan: ${detail}. Pastikan paket tesseract.js sudah terpasang ("npm install tesseract.js") dan aset worker/bahasa Arab dapat diakses (pada build produksi Vite, gunakan import statis di package.json).`
+        `OCR eksperimental gagal: ${detail}. Pastikan koneksi internet tersedia pada pemuatan pertama model bahasa Arab (ara.traineddata).`,
       );
     } finally {
       if (worker) {
@@ -262,50 +289,47 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
     setErrorMsg(null);
     setStatusMsg(null);
 
-    if (!title.trim()) {
+    const cleanTitle = stripAllHtml(title);
+    if (!cleanTitle) {
       setErrorMsg('Judul kitab wajib diisi.');
       return;
     }
 
-    const slug = buildSafeSlug(bookId, title);
+    const slug = buildSafeSlug(bookId, cleanTitle);
     if (!slug) {
       setErrorMsg(
-        'ID / slug kitab tidak valid (judul non-Latin memerlukan pengisian ID unik huruf/angka, contoh: riyadhus-shalihin).'
+        'ID / slug kitab tidak valid (judul non-Latin memerlukan pengisian ID huruf/angka, contoh: riyadhus-shalihin).',
       );
       return;
     }
 
     const validPages = pages.filter((p) => p.text_arabic.trim() || p.translation_id.trim());
     if (validPages.length === 0) {
-      setErrorMsg('Tambahkan minimal 1 halaman yang memiliki teks Arab atau terjemahan.');
+      setErrorMsg('Tambahkan minimal 1 paragraf/halaman yang memiliki teks Arab atau terjemahan.');
       return;
     }
 
     try {
+      const rows = buildBookContentRows(slug, validPages);
+      const serialized = JSON.stringify(rows, null, 2);
+      const sizeBytes = new TextEncoder().encode(serialized).length;
+      const hash = await sha256Hex(serialized);
+      const totalPages = Math.max(1, ...rows.map((r) => r.page_number));
+
       await db.transaction('rw', db.books, db.book_contents, async () => {
         const existing = await db.books.get(slug);
-        const rows: BookContent[] = validPages.map((p, idx) => ({
-          id: `${slug}:${p.page_number}:${idx + 1}`,
-          book_id: slug,
-          page_number: p.page_number,
-          paragraph_index: idx + 1,
-          chapter_title: p.chapter_title.trim() || `Halaman ${p.page_number}`,
-          text_arabic: p.text_arabic,
-          text_normalized: normalizeArabic(p.text_arabic),
-          translation_id: p.translation_id,
-        }));
-        const serializedSize = new TextEncoder().encode(JSON.stringify(rows)).length;
         await db.books.put({
           book_id: slug,
-          title: title.trim(),
-          author: author.trim() || 'Anonim',
+          title: cleanTitle,
+          author: stripAllHtml(author) || 'Anonim',
           category,
-          description: description.trim(),
-          total_pages: validPages.length,
+          description: stripAllHtml(description),
+          total_pages: totalPages,
           version: existing?.version ?? '1.0.0',
-          size_bytes: serializedSize,
-          sha256: existing?.sha256 ?? '0'.repeat(64),
-          license: existing?.license ?? 'Impor Lokal /admin',
+          size_bytes: sizeBytes,
+          sha256: hash,
+          license: stripAllHtml(license) || 'Impor Lokal /admin',
+          source_url: stripAllHtml(sourceUrl) || undefined,
           is_downloaded: 1,
           is_custom: 1,
           last_opened_at: existing?.last_opened_at ?? null,
@@ -315,8 +339,11 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
         await db.book_contents.bulkAdd(rows);
       });
 
+      upsertBookIntoFts(rows);
       setBookId(slug);
-      setStatusMsg(`Kitab "${title.trim()}" (${validPages.length} halaman) berhasil disimpan ke IndexedDB.`);
+      setStatusMsg(
+        `Kitab "${cleanTitle}" (${rows.length} paragraf / ${totalPages} hal) disimpan & diindeks ke Cari Ibarat. SHA-256: ${hash.slice(0, 12)}...`,
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan kitab ke IndexedDB.');
     }
@@ -326,27 +353,34 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const contentRows = await db.book_contents
+      const rawRows = await db.book_contents
         .where('book_id')
         .equals(book.book_id)
-        .sortBy('page_number');
+        .toArray();
+      const contentRows = rawRows.sort((a, b) =>
+        a.page_number !== b.page_number
+          ? a.page_number - b.page_number
+          : a.paragraph_index - b.paragraph_index,
+      );
 
       setBookId(book.book_id);
       setTitle(book.title);
       setAuthor(book.author);
       setCategory(book.category);
       setDescription(book.description);
+      setLicense(book.license);
+      setSourceUrl(book.source_url ?? '');
       setPages(
         contentRows.length > 0
           ? contentRows.map((c) => ({
-              page_number: c.page_number,
-              chapter_title: c.chapter_title,
-              text_arabic: c.text_arabic,
-              translation_id: c.translation_id,
-            }))
-          : [{ page_number: 1, chapter_title: 'Bab 1', text_arabic: '', translation_id: '' }]
+            page_number: c.page_number,
+            chapter_title: c.chapter_title,
+            text_arabic: c.text_arabic,
+            translation_id: c.translation_id,
+          }))
+          : [{ page_number: 1, chapter_title: 'Bab 1', text_arabic: '', translation_id: '' }],
       );
-      setStatusMsg(`Kitab "${book.title}" dimuat ke editor (${contentRows.length} halaman).`);
+      setStatusMsg(`Kitab "${book.title}" dimuat ke editor (${contentRows.length} paragraf).`);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat data kitab.');
@@ -361,49 +395,74 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
         await db.book_contents.where('book_id').equals(targetBookId).delete();
         await db.books.delete(targetBookId);
       });
+      removeBookFromFts(targetBookId);
       setConfirmDeleteId(null);
-      setStatusMsg(`Kitab "${targetTitle}" dihapus dari penyimpanan lokal.`);
+      setStatusMsg(`Kitab "${targetTitle}" dihapus dari penyimpanan lokal dan indeks pencarian.`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Gagal menghapus kitab.');
     }
   };
 
-  const exportStaticJson = () => {
-    const slug = buildSafeSlug(bookId, title) || 'kitab-baru';
-    triggerJsonDownload(`${slug}.json`, pages);
+  const exportStaticJson = async () => {
+    const cleanTitle = stripAllHtml(title);
+    const slug = buildSafeSlug(bookId, cleanTitle) || 'kitab-baru';
+    const validPages = pages.filter((p) => p.text_arabic.trim() || p.translation_id.trim());
+    if (validPages.length === 0) {
+      setErrorMsg('Tambahkan minimal 1 paragraf sebelum mengekspor JSON.');
+      return;
+    }
+    const rows = buildBookContentRows(slug, validPages);
+    const jsonText = JSON.stringify(rows, null, 2);
+    const hash = await sha256Hex(jsonText);
+    triggerJsonDownload(`${slug}.json`, jsonText);
     setErrorMsg(null);
-    setStatusMsg(`File ${slug}.json diunduh. Simpan di folder public/data/books/.`);
+    setStatusMsg(
+      `File ${slug}.json diunduh. Simpan ke public/data/books/ dan perbarui checksums.json (SHA-256: ${hash}).`,
+    );
   };
 
-  const exportCatalogJson = () => {
-    const slug = buildSafeSlug(bookId, title);
-    if (!slug || !title.trim()) {
+  const exportCatalogJson = async () => {
+    const cleanTitle = stripAllHtml(title);
+    const slug = buildSafeSlug(bookId, cleanTitle);
+    if (!slug || !cleanTitle) {
       setErrorMsg('Isi judul dan ID/slug kitab sebelum mengekspor katalog.');
       return;
     }
     const validPages = pages.filter((p) => p.text_arabic.trim() || p.translation_id.trim());
+    if (validPages.length === 0) {
+      setErrorMsg('Tambahkan minimal 1 paragraf sebelum mengekspor katalog.');
+      return;
+    }
+    const rows = buildBookContentRows(slug, validPages);
+    const serialized = JSON.stringify(rows, null, 2);
+    const hash = await sha256Hex(serialized);
+    const sizeBytes = new TextEncoder().encode(serialized).length;
+    const totalPages = Math.max(1, ...rows.map((r) => r.page_number));
+
     const catalogEntry: Book = {
       book_id: slug,
-      title: title.trim(),
-      author: author.trim() || 'Anonim',
+      title: cleanTitle,
+      author: stripAllHtml(author) || 'Anonim',
       category,
-      description: description.trim(),
-      total_pages: validPages.length || pages.length,
+      description: stripAllHtml(description),
+      total_pages: totalPages,
       version: '1.0.0',
-      size_bytes: new TextEncoder().encode(JSON.stringify(validPages)).length,
-      sha256: '0'.repeat(64),
-      license: 'Dataset Statis (/admin)',
+      size_bytes: sizeBytes,
+      sha256: hash,
+      license: stripAllHtml(license) || 'Dataset Statis (/admin)',
+      source_url: stripAllHtml(sourceUrl) || undefined,
       is_downloaded: 0,
       is_custom: 1,
       last_opened_at: null,
     };
-    const mergedCatalog = [
-      ...savedBooks.filter((b) => b.book_id !== slug),
-      catalogEntry,
-    ];
-    triggerJsonDownload('books.json', mergedCatalog);
+    const mergedCatalog = {
+      schema_version: 3,
+      updated_at: nowUtcIso(),
+      books: [...savedBooks.filter((b) => b.book_id !== slug), catalogEntry],
+    };
+    triggerJsonDownload('index.json', JSON.stringify(mergedCatalog, null, 2));
     setErrorMsg(null);
-    setStatusMsg('File books.json diunduh. Simpan di folder public/data/books.json.');
+    setStatusMsg('File index.json diunduh. Simpan di folder public/data/books/index.json.');
   };
 
   const updatePage = (idx: number, patch: Partial<EditablePage>) => {
@@ -427,13 +486,13 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
         </button>
         <div>
           <h1 className="text-base font-bold text-slate-900">Admin / Importer Kitab Lokal</h1>
-          <p className="text-[11px] text-slate-500">100% sisi klien tanpa server berbayar</p>
+          <p className="text-[11px] text-slate-500">100% sisi klien · dikontrol VITE_ENABLE_ADMIN</p>
         </div>
       </div>
 
       {statusMsg && (
         <div className="flex items-start justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
-          <span>{statusMsg}</span>
+          <span className="break-all">{statusMsg}</span>
           <button
             type="button"
             onClick={() => setStatusMsg(null)}
@@ -490,6 +549,18 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
           <option value="tafsir">Tafsir</option>
           <option value="tasawuf">Tasawuf</option>
         </select>
+        <input
+          value={license}
+          onChange={(e) => setLicense(e.target.value)}
+          placeholder="Lisensi / Status Hak Cipta (mis. Domain Publik)"
+          className="w-full rounded-xl border border-slate-300 p-2 text-xs"
+        />
+        <input
+          value={sourceUrl}
+          onChange={(e) => setSourceUrl(e.target.value)}
+          placeholder="URL Sumber (opsional)"
+          className="w-full rounded-xl border border-slate-300 p-2 text-xs"
+        />
         <textarea
           rows={2}
           value={description}
@@ -499,38 +570,43 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
         />
       </div>
 
-      <div className="grid grid-cols-2 gap-2">
-        <label className="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white py-2.5 text-xs font-semibold text-slate-800">
-          <Upload className="h-4 w-4" />
-          Upload JSON/CSV/TXT
-          <input
-            type="file"
-            accept=".json,.csv,.txt"
-            className="hidden"
-            onChange={(e) => void handleFileUpload(e)}
-          />
-        </label>
-        <label
-          className={`flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white py-2.5 text-xs font-semibold text-slate-800 ${
-            isOcrRunning ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
-          }`}
-        >
-          <ScanText className="h-4 w-4" />
-          {isOcrRunning ? 'Memindai...' : 'OCR Gambar (Opsional)'}
-          <input
-            type="file"
-            accept="image/*"
-            disabled={isOcrRunning}
-            className="hidden"
-            onChange={(e) => void handleOptionalOcr(e)}
-          />
-        </label>
+      <div className="space-y-2">
+        <div className="grid grid-cols-2 gap-2">
+          <label className="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white py-2.5 text-xs font-semibold text-slate-800">
+            <Upload className="h-4 w-4" />
+            Upload JSON/CSV/TXT
+            <input
+              type="file"
+              accept=".json,.csv,.txt"
+              className="hidden"
+              onChange={(e) => void handleFileUpload(e)}
+            />
+          </label>
+          <label
+            className={`flex items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 py-2.5 text-xs font-semibold text-amber-900 ${isOcrRunning ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
+              }`}
+          >
+            <ScanText className="h-4 w-4" />
+            {isOcrRunning ? 'Memindai...' : 'OCR (Eksperimental)'}
+            <input
+              type="file"
+              accept="image/*"
+              disabled={isOcrRunning}
+              className="hidden"
+              onChange={(e) => void handleOptionalOcr(e)}
+            />
+          </label>
+        </div>
+        <p className="text-[11px] text-slate-500">
+          Catatan: Fitur OCR (Tesseract.js, di-<em>lazy load</em>) bersifat eksperimental; hasil
+          baca teks Arab berharakat padat wajib ditinjau manual sebelum dirilis.
+        </p>
       </div>
 
       <div className="space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold text-slate-800">
-            2. Sunting Konten ({pages.length} Hal)
+            2. Sunting Paragraf ({pages.length})
           </h2>
           <button
             type="button"
@@ -538,7 +614,7 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
               setPages((prev) => [
                 ...prev,
                 {
-                  page_number: prev.length + 1,
+                  page_number: prev.length > 0 ? prev[prev.length - 1].page_number + 1 : 1,
                   chapter_title: `Bab ${prev.length + 1}`,
                   text_arabic: '',
                   translation_id: '',
@@ -548,7 +624,7 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
             className="flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-xs font-semibold text-white"
           >
             <Plus className="h-3.5 w-3.5" />
-            Tambah Hal
+            Tambah Entri
           </button>
         </div>
 
@@ -574,7 +650,7 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
                 type="button"
                 disabled={pages.length <= 1}
                 onClick={() => removePage(idx)}
-                aria-label="Hapus halaman"
+                aria-label="Hapus entri"
                 className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:border-red-300 hover:text-red-600 disabled:opacity-30"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -592,7 +668,7 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
               rows={2}
               value={p.translation_id}
               onChange={(e) => updatePage(idx, { translation_id: e.target.value })}
-              placeholder="Terjemahan Bahasa Indonesia..."
+              placeholder="Terjemahan Bahasa Indonesia (draf AI wajib ditinjau manusia)..."
               className="w-full rounded-lg border border-slate-300 p-2 text-xs"
             />
           </div>
@@ -610,7 +686,7 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
         </button>
         <button
           type="button"
-          onClick={exportStaticJson}
+          onClick={() => void exportStaticJson()}
           className="flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 py-3 text-xs font-semibold text-white"
         >
           <Download className="h-4 w-4" />
@@ -618,11 +694,11 @@ export function AdminImporter({ onBack }: { onBack: () => void }) {
         </button>
         <button
           type="button"
-          onClick={exportCatalogJson}
+          onClick={() => void exportCatalogJson()}
           className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white py-3 text-xs font-semibold text-slate-800"
         >
           <BookOpen className="h-4 w-4" />
-          Ekspor books.json
+          Ekspor index.json
         </button>
       </div>
 

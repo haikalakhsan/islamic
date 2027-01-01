@@ -12,9 +12,15 @@ import {
   Share2,
 } from 'lucide-react';
 import { db } from '../db';
-import type { Highlight, HighlightColor } from '../types/annotations';
+import type {
+  Bookmark as BookmarkRecord,
+  Highlight,
+  HighlightColor,
+} from '../types/annotations';
 import type { ReaderTheme } from '../types/preferences';
-import { shareQuoteCard } from '../services/shareCard';
+import { formatShareText, shareQuoteCard } from '../services/shareCanvas';
+import { nowUtcIso } from '../utils/date';
+import { stripAllHtml } from '../utils/sanitize';
 
 interface BookReaderProps {
   bookId: string;
@@ -39,18 +45,49 @@ const CARD_STYLES: Record<ReaderTheme, string> = {
   dark: 'bg-slate-900 border-slate-800',
 };
 
-const HIGHLIGHT_CLASSES: Record<HighlightColor, string> = {
-  yellow: 'bg-yellow-200/85 text-slate-900',
-  green: 'bg-emerald-200/85 text-slate-900',
-  blue: 'bg-sky-200/85 text-slate-900',
-  pink: 'bg-pink-200/85 text-slate-900',
+const HIGHLIGHT_CLASSES: Record<ReaderTheme, Record<HighlightColor, string>> = {
+  light: {
+    yellow: 'bg-yellow-200/85 text-slate-900',
+    green: 'bg-emerald-200/85 text-slate-900',
+    blue: 'bg-sky-200/85 text-slate-900',
+    pink: 'bg-pink-200/85 text-slate-900',
+  },
+  sepia: {
+    yellow: 'bg-yellow-200/90 text-amber-950',
+    green: 'bg-emerald-200/80 text-amber-950',
+    blue: 'bg-sky-200/80 text-amber-950',
+    pink: 'bg-pink-200/80 text-amber-950',
+  },
+  dark: {
+    yellow: 'bg-yellow-500/25 text-slate-100',
+    green: 'bg-emerald-500/25 text-slate-100',
+    blue: 'bg-sky-500/25 text-slate-100',
+    pink: 'bg-pink-500/25 text-slate-100',
+  },
 };
 
-const COLORS: HighlightColor[] = ['yellow', 'green', 'blue', 'pink'];
+const COLORS: readonly HighlightColor[] = ['yellow', 'green', 'blue', 'pink'];
 
-function openWhatsAppText(title: string, subtitle: string, textArabic: string, translation: string): void {
-  const message = `${title} (${subtitle})\n\n${textArabic}\n\n"${translation}"`;
+function openWhatsAppText(
+  title: string,
+  subtitle: string,
+  textArabic: string,
+  translation: string,
+): void {
+  const message = formatShareText({
+    textArabic,
+    translationId: translation,
+    referenceLabel: `${title} (${subtitle})`,
+  });
   window.open(`https://wa.me/?text=${encodeURIComponent(message)}`, '_blank', 'noopener,noreferrer');
+}
+
+function belongsToBook(targetId: string, id: string, bookId: string): boolean {
+  return (
+    targetId.startsWith(`${bookId}:`) ||
+    id.startsWith(`book:${bookId}:`) ||
+    id.startsWith(`hl:book:${bookId}:`)
+  );
 }
 
 export function BookReader({
@@ -67,28 +104,41 @@ export function BookReader({
   const [jumpInput, setJumpInput] = useState(String(initialPage));
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
+  const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
   useEffect(() => {
     setPageNumber(initialPage);
     setJumpInput(String(initialPage));
     setEditingNoteId(null);
     setNoteDraft('');
+    setNoticeMessage(null);
   }, [bookId, initialPage]);
 
   useEffect(() => {
-    void db.books.update(bookId, { last_opened_at: new Date().toISOString() });
+    void db.books
+      .update(bookId, { last_opened_at: nowUtcIso() })
+      .catch(() => undefined);
   }, [bookId]);
 
   const book = useLiveQuery(() => db.books.get(bookId), [bookId]);
-  const allContents =
-    useLiveQuery(
-      () => db.book_contents.where('book_id').equals(bookId).sortBy('page_number'),
-      [bookId]
-    ) ?? [];
+  const rawContents = useLiveQuery(
+    () => db.book_contents.where('book_id').equals(bookId).toArray(),
+    [bookId],
+  );
+
+  const allContents = useMemo(
+    () =>
+      [...(rawContents ?? [])].sort((a, b) =>
+        a.page_number !== b.page_number
+          ? a.page_number - b.page_number
+          : (a.paragraph_index ?? 0) - (b.paragraph_index ?? 0),
+      ),
+    [rawContents],
+  );
 
   const pageNumbers = useMemo(
     () => Array.from(new Set(allContents.map((c) => c.page_number))).sort((a, b) => a - b),
-    [allContents]
+    [allContents],
   );
 
   const minPage = pageNumbers.length > 0 ? pageNumbers[0] : 1;
@@ -117,82 +167,195 @@ export function BookReader({
     return null;
   }, [pageNumbers, currentPageIndex, pageNumber]);
 
-  const pageItems = allContents.filter((c) => c.page_number === pageNumber);
+  const pageItems = useMemo(
+    () => allContents.filter((c) => c.page_number === pageNumber),
+    [allContents, pageNumber],
+  );
 
-  const bookmarks =
-    useLiveQuery(() => db.bookmarks.where('target_type').equals('book').toArray(), []) ?? [];
-  const highlights =
-    useLiveQuery(() => db.highlights.where('target_type').equals('book').toArray(), []) ?? [];
+  const rawBookmarks = useLiveQuery(
+    () => db.bookmarks.where('target_type').equals('book').toArray(),
+    [],
+  );
+  const rawHighlights = useLiveQuery(
+    () => db.highlights.where('target_type').equals('book').toArray(),
+    [],
+  );
 
-  const bookmarkSet = new Set(bookmarks.map((b) => b.id));
-  const highlightMap = new Map<string, Highlight>(highlights.map((h) => [h.id, h]));
-
-  const toggleBookmark = async (page: number, chapterTitle: string) => {
-    const id = `book:${bookId}:${page}`;
-    if (bookmarkSet.has(id)) {
-      await db.bookmarks.delete(id);
-    } else {
-      const now = new Date().toISOString();
-      await db.bookmarks.put({
-        id,
-        target_type: 'book',
-        target_id: `${bookId}:${page}:1`,
-        page_number: page,
-        label: `${book?.title ?? bookId} · ${chapterTitle}`,
-        is_deleted: 0,
-        deleted_at: null,
-        created_at: now,
-        updated_at: now,
-      });
+  const bookBookmarkByPage = useMemo(() => {
+    const map = new Map<number, BookmarkRecord>();
+    for (const bm of rawBookmarks ?? []) {
+      if (bm.is_deleted === 0 && belongsToBook(bm.target_id, bm.id, bookId)) {
+        map.set(bm.page_number, bm);
+      }
     }
-  };
+    return map;
+  }, [rawBookmarks, bookId]);
 
-  const cycleHighlight = async (contentId: string | number, excerpt: string, page: number) => {
-    const id = `hl:book:${bookId}:${page}:${contentId}`;
-    const existing = highlightMap.get(id);
-    const now = new Date().toISOString();
+  const highlightByTarget = useMemo(() => {
+    const map = new Map<string, Highlight>();
+    for (const hl of rawHighlights ?? []) {
+      if (hl.is_deleted === 0 && belongsToBook(hl.target_id, hl.id, bookId)) {
+        map.set(hl.target_id, hl);
+      }
+    }
+    return map;
+  }, [rawHighlights, bookId]);
 
-    if (!existing) {
-      await db.highlights.put({
-        id,
-        target_type: 'book',
-        target_id: String(contentId),
+  const cleanBookTitle = stripAllHtml(book?.title ?? 'Pembaca Kitab');
+  const cleanBookAuthor = stripAllHtml(book?.author ?? '');
+
+  const toggleBookmark = async (page: number, cleanChapterTitle: string) => {
+    const now = nowUtcIso();
+    const targetId = `${bookId}:${page}:1`;
+    const label = `${stripAllHtml(book?.title ?? bookId)} · ${cleanChapterTitle}`;
+
+    const matches = await db.bookmarks
+      .where('target_type')
+      .equals('book')
+      .filter(
+        (b) => belongsToBook(b.target_id, b.id, bookId) && b.page_number === page,
+      )
+      .toArray();
+
+    const active = matches.filter((b) => b.is_deleted === 0);
+    if (active.length > 0) {
+      await db.transaction('rw', db.bookmarks, async () => {
+        for (const bm of active) {
+          await db.bookmarks.update(bm.id, {
+            is_deleted: 1,
+            deleted_at: now,
+            updated_at: now,
+          });
+        }
+      });
+      return;
+    }
+
+    if (matches.length > 0) {
+      const latest = [...matches].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
+      await db.bookmarks.update(latest.id, {
         page_number: page,
-        start_offset: 0,
-        end_offset: excerpt.length,
-        quote_text: excerpt,
-        color: 'yellow',
+        label,
         is_deleted: 0,
         deleted_at: null,
-        created_at: now,
         updated_at: now,
       });
       return;
     }
 
-    const nextIdx = COLORS.indexOf(existing.color) + 1;
-    if (nextIdx >= COLORS.length) {
-      await db.highlights.delete(id);
-      if (editingNoteId === id) {
-        setEditingNoteId(null);
-        setNoteDraft('');
+    await db.bookmarks.put({
+      id: `book:${bookId}:${page}`,
+      target_type: 'book',
+      target_id: targetId,
+      page_number: page,
+      label,
+      is_deleted: 0,
+      deleted_at: null,
+      created_at: now,
+      updated_at: now,
+    });
+  };
+
+  const cycleHighlight = async (contentId: string, cleanExcerpt: string, page: number) => {
+    const now = nowUtcIso();
+    const quoteText = cleanExcerpt.slice(0, 120);
+
+    const matches = await db.highlights
+      .where('target_type')
+      .equals('book')
+      .filter((h) => h.target_id === contentId)
+      .toArray();
+
+    const active = matches
+      .filter((h) => h.is_deleted === 0)
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+
+    if (active.length > 0) {
+      const current = active[0];
+      const nextIdx = COLORS.indexOf(current.color) + 1;
+      if (nextIdx >= COLORS.length) {
+        await db.transaction('rw', db.highlights, async () => {
+          for (const hl of active) {
+            await db.highlights.update(hl.id, {
+              is_deleted: 1,
+              deleted_at: now,
+              updated_at: now,
+            });
+          }
+        });
+        if (editingNoteId === current.id) {
+          setEditingNoteId(null);
+          setNoteDraft('');
+        }
+      } else {
+        await db.highlights.update(current.id, {
+          color: COLORS[nextIdx],
+          updated_at: now,
+        });
       }
-    } else {
-      await db.highlights.put({
-        ...existing,
-        color: COLORS[nextIdx],
+      return;
+    }
+
+    if (matches.length > 0) {
+      const latest = [...matches].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
+      await db.highlights.update(latest.id, {
+        page_number: page,
+        start_offset: 0,
+        end_offset: quoteText.length,
+        quote_text: quoteText,
+        color: 'yellow',
+        is_deleted: 0,
+        deleted_at: null,
         updated_at: now,
       });
+      return;
     }
+
+    await db.highlights.put({
+      id: `hl:book:${bookId}:${page}:${contentId}`,
+      target_type: 'book',
+      target_id: contentId,
+      page_number: page,
+      start_offset: 0,
+      end_offset: quoteText.length,
+      quote_text: quoteText,
+      color: 'yellow',
+      is_deleted: 0,
+      deleted_at: null,
+      created_at: now,
+      updated_at: now,
+    });
   };
 
   const saveHighlightNote = async (highlightId: string) => {
+    const cleanNote = stripAllHtml(noteDraft);
     await db.highlights.update(highlightId, {
-      note: noteDraft.trim() || undefined,
-      updated_at: new Date().toISOString(),
+      note: cleanNote || undefined,
+      updated_at: nowUtcIso(),
     });
     setEditingNoteId(null);
     setNoteDraft('');
+  };
+
+  const handleShareCard = async (
+    title: string,
+    subtitle: string,
+    textArabic: string,
+    translation: string,
+  ) => {
+    try {
+      const outcome = await shareQuoteCard({
+        title,
+        subtitle,
+        textArabic,
+        translation,
+        theme,
+      });
+      if (outcome === 'downloaded') setNoticeMessage('Kartu kutipan berhasil diunduh.');
+      else if (outcome === 'copied') setNoticeMessage('Teks kutipan disalin ke papan klip.');
+    } catch {
+      setNoticeMessage('Gagal membuat kartu kutipan.');
+    }
   };
 
   const cycleTheme = () => {
@@ -204,6 +367,8 @@ export function BookReader({
     const clamped = Math.max(minPage, Math.min(maxPage, target));
     setPageNumber(clamped);
     setJumpInput(String(clamped));
+    setEditingNoteId(null);
+    setNoteDraft('');
   };
 
   return (
@@ -218,8 +383,8 @@ export function BookReader({
           <ArrowLeft className="h-4 w-4" />
         </button>
         <div className="min-w-0 flex-1">
-          <h1 className="truncate text-sm font-bold">{book?.title ?? 'Pembaca Kitab'}</h1>
-          <p className="truncate text-[11px] opacity-70">{book?.author}</p>
+          <h1 className="truncate text-sm font-bold">{cleanBookTitle}</h1>
+          {cleanBookAuthor && <p className="truncate text-[11px] opacity-70">{cleanBookAuthor}</p>}
         </div>
         <div className="flex items-center gap-1">
           <button
@@ -256,6 +421,8 @@ export function BookReader({
         </div>
       </div>
 
+      {noticeMessage && <p className="mb-3 text-[11px] opacity-80">{noticeMessage}</p>}
+
       {pageNumbers.length > 0 && (
         <select
           value={pageNumbers.includes(pageNumber) ? pageNumber : ''}
@@ -269,7 +436,7 @@ export function BookReader({
             const first = allContents.find((c) => c.page_number === pn);
             return (
               <option key={pn} value={pn}>
-                Hal. {pn} — {first?.chapter_title ?? 'Bagian'}
+                Hal. {pn} — {stripAllHtml(first?.chapter_title ?? 'Bagian')}
               </option>
             );
           })}
@@ -278,35 +445,44 @@ export function BookReader({
 
       <div className="space-y-4">
         {pageItems.map((item) => {
-          const cid = item.id ?? item.page_number;
-          const bKey = `book:${bookId}:${item.page_number}`;
-          const hKey = `hl:book:${bookId}:${item.page_number}:${cid}`;
-          const hl = highlightMap.get(hKey);
+          const contentId = String(
+            item.id ?? `${bookId}:${item.page_number}:${item.paragraph_index ?? 1}`,
+          );
+          const cleanChapter = stripAllHtml(item.chapter_title);
+          const cleanSubchapter = item.subchapter_title ? stripAllHtml(item.subchapter_title) : '';
+          const cleanArabic = stripAllHtml(item.text_arabic);
+          const cleanTranslation = stripAllHtml(item.translation_id);
+          const subtitleLabel = cleanSubchapter
+            ? `${cleanChapter} · ${cleanSubchapter} · Hal. ${item.page_number}`
+            : `${cleanChapter} · Hal. ${item.page_number}`;
+
+          const bm = bookBookmarkByPage.get(item.page_number);
+          const hl = highlightByTarget.get(contentId);
 
           return (
-            <div key={cid} className={`rounded-2xl border p-4 ${CARD_STYLES[theme]}`}>
+            <div key={contentId} className={`rounded-2xl border p-4 ${CARD_STYLES[theme]}`}>
               <div className="mb-3 flex items-center justify-between gap-2 text-xs opacity-80">
-                <span className="truncate font-medium">
-                  {item.chapter_title} · Hal. {item.page_number}
-                </span>
+                <span className="truncate font-medium">{subtitleLabel}</span>
                 <div className="flex shrink-0 items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => void toggleBookmark(item.page_number, item.chapter_title)}
-                    aria-label="Bookmark"
+                    onClick={() => void toggleBookmark(item.page_number, cleanChapter)}
+                    aria-label={bm ? 'Hapus bookmark halaman' : 'Bookmark halaman'}
                   >
                     <Bookmark
-                      className={`h-4 w-4 ${
-                        bookmarkSet.has(bKey) ? 'fill-emerald-600 text-emerald-600' : ''
-                      }`}
+                      className={`h-4 w-4 ${bm ? 'fill-emerald-600 text-emerald-600' : ''}`}
                     />
                   </button>
                   <button
                     type="button"
                     onClick={() =>
-                      void cycleHighlight(cid, item.translation_id.slice(0, 80), item.page_number)
+                      void cycleHighlight(
+                        contentId,
+                        cleanTranslation || cleanArabic,
+                        item.page_number,
+                      )
                     }
-                    aria-label="Highlight"
+                    aria-label="Highlight paragraf"
                   >
                     <Highlighter className={`h-4 w-4 ${hl ? 'text-amber-500' : ''}`} />
                   </button>
@@ -314,10 +490,10 @@ export function BookReader({
                     type="button"
                     onClick={() =>
                       openWhatsAppText(
-                        book?.title ?? bookId,
-                        `${item.chapter_title} · Hal. ${item.page_number}`,
-                        item.text_arabic,
-                        item.translation_id
+                        cleanBookTitle,
+                        subtitleLabel,
+                        cleanArabic,
+                        cleanTranslation,
                       )
                     }
                     aria-label="Bagikan ke WhatsApp"
@@ -327,12 +503,12 @@ export function BookReader({
                   <button
                     type="button"
                     onClick={() =>
-                      void shareQuoteCard({
-                        title: book?.title ?? bookId,
-                        subtitle: `${item.chapter_title} · Hal. ${item.page_number}`,
-                        textArabic: item.text_arabic,
-                        translation: item.translation_id,
-                      })
+                      void handleShareCard(
+                        cleanBookTitle,
+                        subtitleLabel,
+                        cleanArabic,
+                        cleanTranslation,
+                      )
                     }
                     aria-label="Bagikan kartu gambar"
                   >
@@ -344,17 +520,16 @@ export function BookReader({
               <p
                 dir="rtl"
                 style={{ fontSize: `${1.5 * fontScale}rem` }}
-                className={`font-quran rounded-lg p-1.5 text-right leading-[2.2] ${
-                  hl ? HIGHLIGHT_CLASSES[hl.color] : ''
-                }`}
+                className={`font-quran rounded-lg p-1.5 text-right leading-[2.2] ${hl ? HIGHLIGHT_CLASSES[theme][hl.color] : ''
+                  }`}
               >
-                {item.text_arabic}
+                {cleanArabic}
               </p>
-              <p className="mt-3 text-sm leading-relaxed opacity-90">{item.translation_id}</p>
+              <p className="mt-3 text-sm leading-relaxed opacity-90">{cleanTranslation}</p>
 
               {hl && (
-                <div className="mt-3 border-t border-current/10 pt-2 text-[11px]">
-                  {editingNoteId === hKey ? (
+                <div className="mt-3 border-t border-current/15 pt-2 text-[11px]">
+                  {editingNoteId === hl.id ? (
                     <div className="flex gap-1.5">
                       <input
                         value={noteDraft}
@@ -364,7 +539,7 @@ export function BookReader({
                       />
                       <button
                         type="button"
-                        onClick={() => void saveHighlightNote(hKey)}
+                        onClick={() => void saveHighlightNote(hl.id)}
                         className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-xs font-semibold text-white"
                       >
                         <Save className="h-3 w-3" />
@@ -374,12 +549,14 @@ export function BookReader({
                   ) : (
                     <div className="flex items-center justify-between gap-2">
                       <span className="italic opacity-80">
-                        {hl.note ? `Catatan: ${hl.note}` : 'Belum ada catatan highlight.'}
+                        {hl.note
+                          ? `Catatan: ${stripAllHtml(hl.note)}`
+                          : 'Belum ada catatan highlight.'}
                       </span>
                       <button
                         type="button"
                         onClick={() => {
-                          setEditingNoteId(hKey);
+                          setEditingNoteId(hl.id);
                           setNoteDraft(hl.note ?? '');
                         }}
                         className="inline-flex shrink-0 items-center gap-1 font-semibold text-emerald-600"

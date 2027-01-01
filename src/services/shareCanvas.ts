@@ -184,3 +184,71 @@ export function buildQuoteCardSvgFallback(payload: QuoteCardPayload): string {
   </foreignObject>
 </svg>`;
 }
+
+export interface ShareQuoteCardInput {
+  title: string;
+  subtitle: string;
+  textArabic: string;
+  translation: string;
+  theme?: ReaderTheme;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Membagikan kartu kutipan via Web Share API, unduh PNG, fallback SVG, atau salin teks.
+ */
+export async function shareQuoteCard(
+  input: ShareQuoteCardInput,
+): Promise<'shared' | 'downloaded' | 'copied' | 'cancelled'> {
+  const payload: QuoteCardPayload = {
+    textArabic: input.textArabic,
+    translationId: input.translation,
+    referenceLabel: `${input.title} (${input.subtitle})`,
+    theme: input.theme ?? 'sepia',
+  };
+
+  let blob: Blob;
+  try {
+    blob = await renderQuoteCardToBlob(payload);
+  } catch {
+    try {
+      const svg = buildQuoteCardSvgFallback(payload);
+      triggerBlobDownload(new Blob([svg], { type: 'image/svg+xml' }), 'kutipan-hifz.svg');
+      return 'downloaded';
+    } catch {
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(formatShareText(payload));
+      }
+      return 'copied';
+    }
+  }
+
+  const file = new File([blob], 'kutipan-hifz.png', { type: 'image/png' });
+  if (typeof navigator !== 'undefined' && navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({
+        files: [file],
+        title: input.title,
+        text: formatShareText(payload),
+      });
+      return 'shared';
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return 'cancelled';
+      }
+    }
+  }
+
+  triggerBlobDownload(blob, 'kutipan-hifz.png');
+  return 'downloaded';
+}

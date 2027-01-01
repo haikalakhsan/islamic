@@ -65,6 +65,8 @@ const RAW_SAMPLE_VERSES: Omit<Verse, 'text_normalized' | 'text_search_imla' | 'w
   { verse_key: '78:5', surah_number: 78, ayah_number: 5, juz_number: 30, page_number: 582, text_uthmani: 'ثُمَّ كَلَّا سَيَعْلَمُونَ', translation_id: 'sekali lagi tidak! Kelak mereka akan mengetahui.', audio_url_path: '078005.mp3' },
 ];
 
+const IS_PLACEHOLDER_HASH_RE = /^0+$/;
+
 async function fetchVerifiedJson<T>(
   url: string,
   expectedSha256?: string,
@@ -72,14 +74,26 @@ async function fetchVerifiedJson<T>(
   try {
     const res = await fetch(url);
     if (!res.ok) return null;
+
+    // Hindari parsing fallback index.html (HTTP 200) pada dev server Vite
+    const contentType = res.headers.get('content-type') ?? '';
+    if (contentType.includes('text/html')) return null;
+
     const rawText = await res.text();
-    if (expectedSha256 && !/^0+$/.test(expectedSha256)) {
-      const ok = await verifyChecksum(rawText, expectedSha256);
-      if (!ok) {
-        console.warn(`Checksum mismatch for ${url}`);
-        return null;
+    if (expectedSha256) {
+      if (IS_PLACEHOLDER_HASH_RE.test(expectedSha256)) {
+        if (import.meta.env.DEV) {
+          console.warn(`[seed] Checksum placeholder terdeteksi untuk ${url} (dilewati saat dev).`);
+        }
+      } else {
+        const ok = await verifyChecksum(rawText, expectedSha256);
+        if (!ok) {
+          console.error(`[seed] Checksum SHA-256 tidak cocok untuk ${url}`);
+          return null;
+        }
       }
     }
+
     return JSON.parse(rawText) as T;
   } catch {
     return null;
@@ -100,26 +114,45 @@ export async function ensureDatabaseSeeded(): Promise<void> {
     const manifest = await fetchChecksumManifest('/data/checksums.json');
     checksums = manifest.files;
   } catch {
+    if (import.meta.env.DEV) {
+      console.warn('[seed] checksums.json belum tersedia; memakai data sampel lokal.');
+    }
     checksums = {};
   }
 
   const cityCount = await db.cities.count();
-  if (cityCount === 0) {
+  const shouldAttemptFullCities = cityCount <= SAMPLE_CITIES.length;
+  if (shouldAttemptFullCities) {
     const cities = await fetchVerifiedJson<City[]>('/data/cities.json', checksums['cities.json']);
-    await db.cities.bulkPut(cities ?? SAMPLE_CITIES);
+    if (cities && cities.length > 0) {
+      await db.cities.bulkPut(cities);
+    } else if (cityCount === 0) {
+      await db.cities.bulkPut(SAMPLE_CITIES);
+    }
   }
 
   const surahCount = await db.surahs.count();
-  if (surahCount === 0) {
+  const shouldAttemptFullQuran = surahCount < 114;
+  if (shouldAttemptFullQuran) {
     const [surahs, verses] = await Promise.all([
       fetchVerifiedJson<Surah[]>('/data/surahs.json', checksums['surahs.json']),
       fetchVerifiedJson<Verse[]>('/data/verses.json', checksums['verses.json']),
     ]);
 
-    if (surahs && verses) {
-      await db.surahs.bulkPut(surahs);
-      await db.verses.bulkPut(verses);
-    } else {
+    if (surahs && verses && surahs.length > 0 && verses.length > 0) {
+      await db.transaction('rw', db.surahs, db.verses, db.meta, async () => {
+        await db.surahs.bulkPut(surahs);
+        await db.verses.bulkPut(verses);
+        await db.meta.put({
+          key: 'dataset_version',
+          value: `full-${surahs.length}-${verses.length}`,
+          updated_at: nowUtcIso(),
+        });
+      });
+    } else if (surahCount === 0) {
+      if (import.meta.env.DEV) {
+        console.info('[seed] Menggunakan data sampel Al-Qur’an (2 surat).');
+      }
       await db.surahs.bulkPut(SAMPLE_SURAHS);
       const fallbackVerses: Verse[] = RAW_SAMPLE_VERSES.map((v) => ({
         ...v,
@@ -131,14 +164,24 @@ export async function ensureDatabaseSeeded(): Promise<void> {
     }
   }
 
-  const bookCount = await db.books.count();
-  if (bookCount === 0) {
-    const bookIndex = await fetchVerifiedJson<{ books: Book[] }>(
-      '/data/books/index.json',
-      checksums['books/index.json'],
-    );
-    if (bookIndex && Array.isArray(bookIndex.books) && bookIndex.books.length > 0) {
-      await db.books.bulkPut(bookIndex.books);
-    }
+  const bookIndex = await fetchVerifiedJson<{ books: Book[] }>(
+    '/data/books/index.json',
+    checksums['books/index.json'],
+  );
+  if (bookIndex && Array.isArray(bookIndex.books) && bookIndex.books.length > 0) {
+    await db.transaction('rw', db.books, async () => {
+      for (const incoming of bookIndex.books) {
+        const existing = await db.books.get(incoming.book_id);
+        if (!existing) {
+          await db.books.put(incoming);
+        } else if (existing.is_custom === 0) {
+          await db.books.put({
+            ...incoming,
+            is_downloaded: existing.is_downloaded,
+            last_opened_at: existing.last_opened_at,
+          });
+        }
+      }
+    });
   }
 }

@@ -1,8 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Bookmark, ExternalLink, Highlighter, Pencil, Save, Trash2, X } from 'lucide-react';
 import { db } from '../../db';
 import type { AnnotationTargetType, HighlightColor } from '../../types/annotations';
+import { nowUtcIso } from '../../utils/date';
+import { stripAllHtml } from '../../utils/sanitize';
 
 interface AnnotationsModalProps {
   isOpen: boolean;
@@ -19,6 +21,34 @@ const COLOR_DOT: Record<HighlightColor, string> = {
   pink: 'bg-pink-500',
 };
 
+function toUtcMs(iso: string): number {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function parseSurahNumber(targetId: string): number | undefined {
+  const raw = targetId.split(':')[0];
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 114 ? parsed : undefined;
+}
+
+function parseBookId(targetId: string, recordId: string): string | null {
+  if (targetId.includes(':')) {
+    const id = targetId.split(':')[0];
+    if (id) return id;
+  }
+  if (recordId.startsWith('book:')) {
+    const id = recordId.split(':')[1];
+    if (id) return id;
+  }
+  if (recordId.startsWith('hl:book:')) {
+    const id = recordId.split(':')[2];
+    if (id) return id;
+  }
+  return null;
+}
+
 export function AnnotationsModal({
   isOpen,
   initialTab = 'bookmarks',
@@ -31,23 +61,64 @@ export function AnnotationsModal({
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
 
-  const bookmarks = useLiveQuery(() => db.bookmarks.toArray(), []) ?? [];
-  const highlights = useLiveQuery(() => db.highlights.toArray(), []) ?? [];
+  useEffect(() => {
+    if (isOpen) {
+      setActiveTab(initialTab);
+      setEditingNoteId(null);
+      setNoteDraft('');
+    }
+  }, [isOpen, initialTab]);
+
+  const rawBookmarks = useLiveQuery(() => db.bookmarks.toArray(), []);
+  const rawHighlights = useLiveQuery(() => db.highlights.toArray(), []);
+
+  const filteredBookmarks = useMemo(
+    () =>
+      (rawBookmarks ?? [])
+        .filter((b) => b.is_deleted === 0)
+        .filter((b) => filterType === 'all' || b.target_type === filterType)
+        .sort((a, b) => toUtcMs(b.updated_at) - toUtcMs(a.updated_at)),
+    [rawBookmarks, filterType],
+  );
+
+  const filteredHighlights = useMemo(
+    () =>
+      (rawHighlights ?? [])
+        .filter((h) => h.is_deleted === 0)
+        .filter((h) => filterType === 'all' || h.target_type === filterType)
+        .sort((a, b) => toUtcMs(b.updated_at) - toUtcMs(a.updated_at)),
+    [rawHighlights, filterType],
+  );
 
   if (!isOpen) return null;
 
-  const filteredBookmarks = bookmarks
-    .filter((b) => filterType === 'all' || b.target_type === filterType)
-    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  const softDeleteBookmark = async (id: string) => {
+    const now = nowUtcIso();
+    await db.bookmarks.update(id, {
+      is_deleted: 1,
+      deleted_at: now,
+      updated_at: now,
+    });
+  };
 
-  const filteredHighlights = highlights
-    .filter((h) => filterType === 'all' || h.target_type === filterType)
-    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  const softDeleteHighlight = async (id: string) => {
+    const now = nowUtcIso();
+    await db.highlights.update(id, {
+      is_deleted: 1,
+      deleted_at: now,
+      updated_at: now,
+    });
+    if (editingNoteId === id) {
+      setEditingNoteId(null);
+      setNoteDraft('');
+    }
+  };
 
   const saveHighlightNote = async (id: string) => {
+    const cleanNote = stripAllHtml(noteDraft);
     await db.highlights.update(id, {
-      note: noteDraft.trim() || undefined,
-      updated_at: new Date().toISOString(),
+      note: cleanNote || undefined,
+      updated_at: nowUtcIso(),
     });
     setEditingNoteId(null);
     setNoteDraft('');
@@ -73,11 +144,10 @@ export function AnnotationsModal({
             <button
               type="button"
               onClick={() => setActiveTab('bookmarks')}
-              className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold ${
-                activeTab === 'bookmarks'
+              className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold ${activeTab === 'bookmarks'
                   ? 'bg-emerald-700 text-white'
                   : 'bg-slate-100 text-slate-700'
-              }`}
+                }`}
             >
               <Bookmark className="h-3.5 w-3.5" />
               Bookmark ({filteredBookmarks.length})
@@ -85,11 +155,10 @@ export function AnnotationsModal({
             <button
               type="button"
               onClick={() => setActiveTab('highlights')}
-              className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold ${
-                activeTab === 'highlights'
+              className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold ${activeTab === 'highlights'
                   ? 'bg-emerald-700 text-white'
                   : 'bg-slate-100 text-slate-700'
-              }`}
+                }`}
             >
               <Highlighter className="h-3.5 w-3.5" />
               Highlight ({filteredHighlights.length})
@@ -102,11 +171,10 @@ export function AnnotationsModal({
                 key={scope}
                 type="button"
                 onClick={() => setFilterType(scope)}
-                className={`rounded-full px-3 py-1 text-[11px] font-medium ${
-                  filterType === scope
+                className={`rounded-full px-3 py-1 text-[11px] font-medium ${filterType === scope
                     ? 'bg-slate-900 text-white'
                     : 'border border-slate-200 bg-white text-slate-600'
-                }`}
+                  }`}
               >
                 {scope === 'all' ? 'Semua' : scope === 'quran' ? "Al-Qur'an" : 'Kitab'}
               </button>
@@ -124,13 +192,13 @@ export function AnnotationsModal({
                       {bm.target_type === 'quran' ? 'Mushaf' : 'Kitab'}
                     </span>
                     <h3 className="mt-1 truncate text-sm font-bold text-slate-900">
-                      {bm.label || bm.target_id}
+                      {stripAllHtml(bm.label || bm.target_id)}
                     </h3>
                     <p className="truncate text-xs text-slate-600">Hal {bm.page_number}</p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => void db.bookmarks.delete(bm.id)}
+                    onClick={() => void softDeleteBookmark(bm.id)}
                     aria-label="Hapus bookmark"
                     className="rounded-lg p-1.5 text-red-600 hover:bg-red-50"
                   >
@@ -141,10 +209,9 @@ export function AnnotationsModal({
                   type="button"
                   onClick={() => {
                     if (bm.target_type === 'quran') {
-                      const surahNum = Number(bm.target_id.split(':')[0]);
-                      onNavigateQuran(Number.isFinite(surahNum) ? surahNum : undefined, bm.page_number);
+                      onNavigateQuran(parseSurahNumber(bm.target_id), bm.page_number);
                     } else {
-                      const bookId = bm.target_id.split(':')[0];
+                      const bookId = parseBookId(bm.target_id, bm.id);
                       if (bookId) onNavigateBook(bookId, bm.page_number);
                     }
                     onClose();
@@ -163,7 +230,10 @@ export function AnnotationsModal({
 
           {activeTab === 'highlights' &&
             filteredHighlights.map((hl) => (
-              <div key={hl.id} className="space-y-2 rounded-2xl border border-slate-200 bg-slate-50 p-3">
+              <div
+                key={hl.id}
+                className="space-y-2 rounded-2xl border border-slate-200 bg-slate-50 p-3"
+              >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
@@ -172,10 +242,10 @@ export function AnnotationsModal({
                         {hl.target_type === 'quran' ? 'Mushaf' : 'Kitab'} · {hl.target_id}
                       </span>
                     </div>
-                    <p className="mt-1 text-xs text-slate-800">{hl.quote_text}</p>
+                    <p className="mt-1 text-xs text-slate-800">{stripAllHtml(hl.quote_text)}</p>
                     {hl.note && editingNoteId !== hl.id && (
                       <p className="mt-1.5 rounded-lg bg-white p-2 text-[11px] italic text-slate-600">
-                        Catatan: {hl.note}
+                        Catatan: {stripAllHtml(hl.note)}
                       </p>
                     )}
                   </div>
@@ -193,7 +263,7 @@ export function AnnotationsModal({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void db.highlights.delete(hl.id)}
+                      onClick={() => void softDeleteHighlight(hl.id)}
                       aria-label="Hapus highlight"
                       className="rounded-lg p-1.5 text-red-600 hover:bg-red-50"
                     >
@@ -225,10 +295,9 @@ export function AnnotationsModal({
                   type="button"
                   onClick={() => {
                     if (hl.target_type === 'quran') {
-                      const surahNum = Number(hl.target_id.split(':')[0]);
-                      onNavigateQuran(Number.isFinite(surahNum) ? surahNum : undefined, hl.page_number);
+                      onNavigateQuran(parseSurahNumber(hl.target_id), hl.page_number);
                     } else {
-                      const bookId = hl.target_id.split(':')[0];
+                      const bookId = parseBookId(hl.target_id, hl.id);
                       if (bookId) onNavigateBook(bookId, hl.page_number);
                     }
                     onClose();

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Capacitor } from '@capacitor/core';
 import { Geolocation } from '@capacitor/geolocation';
@@ -6,12 +6,16 @@ import { LocalNotifications } from '@capacitor/local-notifications';
 import {
   AlertTriangle,
   Bell,
+  Bookmark,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Database,
   Download,
   Eye,
   EyeOff,
+  HardDrive,
   Info,
   KeyRound,
   Loader2,
@@ -20,24 +24,38 @@ import {
   PauseCircle,
   PlayCircle,
   Save,
+  ShieldCheck,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import { db } from '../db';
+import {
+  clearAudioCacheForSurah,
+  clearSearchHistory,
+  db,
+  deleteDownloadedBook,
+  getStorageUsageSummary,
+  requestPersistentStorage,
+  type StorageUsageSummary,
+} from '../db';
 import type { AiProvider, PrayerName, ReaderTheme, UserPreferences } from '../types/preferences';
-type PrayerAdjustments = Record<PrayerName, number>;
-type AdhanSound = UserPreferences['adhan_sound'];
 import { exportBackupJson, importBackupJson } from '../services/backup';
 import { isNativePlatform, requestNotificationPermission } from '../services/alarm';
+import { removeBookFromFts } from '../services/ftsEngine';
+
+type PrayerAdjustments = Record<PrayerName, number>;
+type AdhanSound = UserPreferences['adhan_sound'];
+type ObligatoryPrayer = Exclude<PrayerName, 'sunrise'>;
 
 interface SettingsProps {
   prefs: UserPreferences;
   onUpdatePrefs: (next: UserPreferences, rebuildPrayer?: boolean) => Promise<void>;
   onOpenAdmin: () => void;
   onTogglePause?: () => Promise<void> | void;
+  onOpenAnnotations?: () => void;
 }
 
-type ObligatoryPrayer = Exclude<PrayerName, 'sunrise'>;
+const IS_ADMIN_ENABLED = import.meta.env.VITE_ENABLE_ADMIN === 'true';
 
 const PRAYER_OPTIONS: Array<{ key: ObligatoryPrayer; label: string }> = [
   { key: 'fajr', label: 'Subuh' },
@@ -58,27 +76,107 @@ const ADJUSTMENT_FIELDS: Array<{ key: keyof PrayerAdjustments; label: string }> 
 
 const ALL_JUZ = Array.from({ length: 30 }, (_, i) => i + 1);
 
-export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: SettingsProps) {
+const OEM_BATTERY_GUIDES: Array<{ brand: string; steps: string }> = [
+  {
+    brand: 'Xiaomi (HyperOS / MIUI)',
+    steps:
+      'Setelan → Aplikasi → Kelola aplikasi → pilih aplikasi → aktifkan Autostart → Penghemat baterai pilih "Tidak ada pembatasan".',
+  },
+  {
+    brand: 'Oppo (ColorOS)',
+    steps:
+      'Setelan → Aplikasi → Manajemen aplikasi → pilih aplikasi → Penggunaan baterai → aktifkan "Izinkan aktivitas latar belakang" & "Izinkan peluncuran otomatis".',
+  },
+  {
+    brand: 'Vivo (Funtouch OS)',
+    steps:
+      'Setelan → Baterai → Konsumsi daya latar belakang tinggi → izinkan aplikasi ini dan aktifkan Autostart di iManager.',
+  },
+  {
+    brand: 'Samsung (One UI)',
+    steps:
+      'Pengaturan → Aplikasi → pilih aplikasi → Baterai → pilih "Tidak dibatasi" agar tidak masuk Daftar Aplikasi Tidur Dalam.',
+  },
+  {
+    brand: 'Realme (Realme UI)',
+    steps:
+      'Pengaturan → Aplikasi → Daftar aplikasi → pilih aplikasi → Penggunaan baterai → aktifkan "Izinkan aktivitas latar belakang" dan kunci di Recent Apps.',
+  },
+];
+
+const MODEL_SUGGESTIONS: Record<AiProvider, string[]> = {
+  gemini: ['gemini-3.5-flash-lite', 'gemini-helium'],
+  groq: ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile'],
+};
+
+function formatStorageBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function clampInt(raw: string, min: number, max: number, fallback: number): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(parsed)));
+}
+
+export function Settings({
+  prefs,
+  onUpdatePrefs,
+  onOpenAdmin,
+  onTogglePause,
+  onOpenAnnotations,
+}: SettingsProps) {
   const cities = useLiveQuery(() => db.cities.orderBy('name').toArray(), []) ?? [];
+  const surahs = useLiveQuery(() => db.surahs.orderBy('surah_number').toArray(), []) ?? [];
+  const downloadedBooks =
+    useLiveQuery(() => db.books.where('is_downloaded').equals(1).toArray(), []) ?? [];
 
   const [statusBanner, setStatusBanner] = useState<{
     type: 'success' | 'error';
     text: string;
   } | null>(null);
   const [apiKeyDraft, setApiKeyDraft] = useState(prefs.ai_api_key ?? '');
+  const [aiModelDraft, setAiModelDraft] = useState(prefs.ai_model ?? '');
   const [showApiKey, setShowApiKey] = useState(false);
   const [fontScaleDraft, setFontScaleDraft] = useState(prefs.arabic_font_scale);
   const [adjustmentsDraft, setAdjustmentsDraft] = useState<PrayerAdjustments>(
     prefs.prayer_adjustments
   );
+  const [offsetDraft, setOffsetDraft] = useState(String(prefs.micro_quiz_offset_minutes));
+  const [dailyNewDraft, setDailyNewDraft] = useState(String(prefs.daily_new_limit));
+  const [dailyTargetDraft, setDailyTargetDraft] = useState(String(prefs.daily_target_questions));
+  const [includeSearchHistory, setIncludeSearchHistory] = useState(false);
+  const [includeCustomBooks, setIncludeCustomBooks] = useState(true);
+  const [showBatteryGuide, setShowBatteryGuide] = useState(false);
+  const [storageSummary, setStorageSummary] = useState<StorageUsageSummary | null>(null);
+  const [audioSurahToClear, setAudioSurahToClear] = useState<number>(78);
   const [isLocating, setIsLocating] = useState(false);
   const [notifStatusLabel, setNotifStatusLabel] = useState<string | null>(null);
   const [exactAlarmLabel, setExactAlarmLabel] = useState<string | null>(null);
   const fontScaleTimerRef = useRef<number | null>(null);
 
+  const refreshStorageSummary = useCallback(async () => {
+    try {
+      const summary = await getStorageUsageSummary();
+      setStorageSummary(summary);
+    } catch {
+      setStorageSummary(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshStorageSummary();
+  }, [refreshStorageSummary, downloadedBooks.length]);
+
   useEffect(() => {
     setApiKeyDraft(prefs.ai_api_key ?? '');
   }, [prefs.ai_api_key]);
+
+  useEffect(() => {
+    setAiModelDraft(prefs.ai_model ?? '');
+  }, [prefs.ai_model]);
 
   useEffect(() => {
     setFontScaleDraft(prefs.arabic_font_scale);
@@ -89,6 +187,18 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
   }, [prefs.prayer_adjustments]);
 
   useEffect(() => {
+    setOffsetDraft(String(prefs.micro_quiz_offset_minutes));
+  }, [prefs.micro_quiz_offset_minutes]);
+
+  useEffect(() => {
+    setDailyNewDraft(String(prefs.daily_new_limit));
+  }, [prefs.daily_new_limit]);
+
+  useEffect(() => {
+    setDailyTargetDraft(String(prefs.daily_target_questions));
+  }, [prefs.daily_target_questions]);
+
+  useEffect(() => {
     return () => {
       if (fontScaleTimerRef.current !== null) {
         window.clearTimeout(fontScaleTimerRef.current);
@@ -96,12 +206,23 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
     };
   }, []);
 
+  const commitPrefs = async (next: UserPreferences, rebuildPrayer = false) => {
+    await onUpdatePrefs(
+      {
+        ...next,
+        updated_at: new Date().toISOString(),
+      },
+      rebuildPrayer
+    );
+  };
+
   const handleCityChange = async (cityId: string) => {
     const found = cities.find((c) => c.id === cityId);
     if (!found) return;
-    await onUpdatePrefs(
+    await commitPrefs(
       {
         ...prefs,
+        location_mode: 'city',
         city_id: found.id,
         city_name: found.name,
         lat: found.lat,
@@ -149,9 +270,10 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
       }
 
       const detectedTz = Intl.DateTimeFormat().resolvedOptions().timeZone || prefs.timezone;
-      await onUpdatePrefs(
+      await commitPrefs(
         {
           ...prefs,
+          location_mode: 'gps',
           city_id: 'GPS-LOCAL',
           city_name: 'Lokasi GPS Lokal',
           lat,
@@ -175,7 +297,7 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
   };
 
   const handleSaveAdjustments = async () => {
-    await onUpdatePrefs({ ...prefs, prayer_adjustments: adjustmentsDraft }, true);
+    await commitPrefs({ ...prefs, prayer_adjustments: adjustmentsDraft }, true);
     setStatusBanner({
       type: 'success',
       text: 'Koreksi ihtiyat disimpan dan jadwal sholat 30 hari dihitung ulang.',
@@ -190,16 +312,16 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
   };
 
   const toggleJuzScope = async (juz: number) => {
-    const currentIds = prefs.hifz_scope.ids;
-    const exists = currentIds.includes(juz);
-    if (exists && currentIds.length <= 1) {
+    const baseIds = prefs.hifz_scope.type === 'juz' ? prefs.hifz_scope.ids : [];
+    const exists = baseIds.includes(juz);
+    if (exists && baseIds.length <= 1) {
       setStatusBanner({ type: 'error', text: 'Minimal harus ada 1 Juz dalam cakupan hafalan.' });
       return;
     }
     const nextIds = exists
-      ? currentIds.filter((j) => j !== juz)
-      : [...currentIds, juz].sort((a, b) => a - b);
-    await onUpdatePrefs({ ...prefs, hifz_scope: { type: 'juz', ids: nextIds } });
+      ? baseIds.filter((j) => j !== juz)
+      : [...baseIds, juz].sort((a, b) => a - b);
+    await commitPrefs({ ...prefs, hifz_scope: { type: 'juz', ids: nextIds } });
   };
 
   const handleFontScaleChange = (nextScale: number) => {
@@ -208,19 +330,30 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
       window.clearTimeout(fontScaleTimerRef.current);
     }
     fontScaleTimerRef.current = window.setTimeout(() => {
-      void onUpdatePrefs({ ...prefs, arabic_font_scale: nextScale });
+      void commitPrefs({ ...prefs, arabic_font_scale: nextScale });
     }, 300);
   };
 
-  const handleSaveApiKey = async () => {
-    const trimmed = apiKeyDraft.trim();
-    await onUpdatePrefs({ ...prefs, ai_api_key: trimmed || null });
+  const handleSaveAiConfig = async () => {
+    const trimmedKey = apiKeyDraft.trim();
+    const trimmedModel = aiModelDraft.trim();
+    await commitPrefs({
+      ...prefs,
+      ai_api_key: trimmedKey || null,
+      ai_model: trimmedModel || null,
+    });
     setStatusBanner({
       type: 'success',
-      text: trimmed
-        ? 'API Key disimpan lokal di IndexedDB perangkat.'
-        : 'API Key dihapus dari perangkat.',
+      text: trimmedKey
+        ? 'Konfigurasi AI & API Key disimpan lokal di IndexedDB perangkat.'
+        : 'Model disimpan; API Key lokal dikosongkan.',
     });
+  };
+
+  const handleClearApiKey = async () => {
+    setApiKeyDraft('');
+    await commitPrefs({ ...prefs, ai_api_key: null });
+    setStatusBanner({ type: 'success', text: 'API Key lokal telah dihapus dari perangkat.' });
   };
 
   const handleCheckNotificationPermissions = async () => {
@@ -266,6 +399,7 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
     try {
       const importedPrefs = await importBackupJson(file);
       await onUpdatePrefs(importedPrefs, true);
+      await refreshStorageSummary();
       setStatusBanner({ type: 'success', text: 'Cadangan JSON berhasil diimpor.' });
     } catch (err) {
       setStatusBanner({
@@ -277,7 +411,10 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
 
   const handleExport = async () => {
     try {
-      await exportBackupJson(prefs);
+      await exportBackupJson(prefs, {
+        include_search_history: includeSearchHistory,
+        include_custom_books: includeCustomBooks,
+      });
       setStatusBanner({
         type: 'success',
         text: 'Cadangan JSON diunduh. API Key AI dikosongkan otomatis demi keamanan.',
@@ -290,17 +427,97 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
     }
   };
 
+  const handleRequestPersist = async () => {
+    const granted = await requestPersistentStorage();
+    await refreshStorageSummary();
+    setStatusBanner({
+      type: granted ? 'success' : 'error',
+      text: granted
+        ? 'Penyimpanan persisten diaktifkan oleh browser/perangkat.'
+        : 'Browser belum mengaktifkan penyimpanan persisten (tetap bisa dipakai normal).',
+    });
+  };
+
+  const handleDeleteBook = async (bookId: string, title: string, isCustom: 0 | 1) => {
+    if (isCustom === 1) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Kitab pribadi tidak dihapus dari sini agar data impor tetap aman.',
+      });
+      return;
+    }
+    if (!window.confirm(`Hapus unduhan offline kitab "${title}"?`)) return;
+    await deleteDownloadedBook(bookId);
+    removeBookFromFts(bookId);
+    await refreshStorageSummary();
+    setStatusBanner({ type: 'success', text: `Unduhan "${title}" dihapus.` });
+  };
+
+  const handleClearAudioForSurah = async () => {
+    const removed = await clearAudioCacheForSurah(audioSurahToClear);
+    await refreshStorageSummary();
+    setStatusBanner({
+      type: 'success',
+      text:
+        removed > 0
+          ? `${removed} berkas audio surat ${audioSurahToClear} dihapus dari cache.`
+          : `Tidak ada cache audio tersimpan untuk surat ${audioSurahToClear}.`,
+    });
+  };
+
+  const handleClearSearchHistory = async () => {
+    if (!window.confirm('Hapus seluruh riwayat pencarian lokal?')) return;
+    await clearSearchHistory();
+    await refreshStorageSummary();
+    setStatusBanner({ type: 'success', text: 'Riwayat pencarian lokal dibersihkan.' });
+  };
+
+  const handleResetHifzProgress = async () => {
+    const first = window.confirm(
+      'Reset seluruh progres hafalan & log kuis? Pastikan Anda sudah mengekspor cadangan JSON.'
+    );
+    if (!first) return;
+    const second = window.confirm(
+      'Konfirmasi terakhir: tindakan ini menghapus permanen hifz_progress dan quiz_logs lokal. Lanjutkan?'
+    );
+    if (!second) return;
+
+    await db.transaction('rw', db.hifz_progress, db.quiz_logs, async () => {
+      await db.hifz_progress.clear();
+      await db.quiz_logs.clear();
+    });
+    await refreshStorageSummary();
+    setStatusBanner({ type: 'success', text: 'Seluruh progres hafalan & log kuis telah direset.' });
+  };
+
+  const activeCoords =
+    prefs.lat !== null && prefs.lng !== null
+      ? `${prefs.lat.toFixed(4)}, ${prefs.lng.toFixed(4)}`
+      : 'Belum diatur';
+
   return (
     <div className="space-y-4 p-4 pb-24">
-      <h1 className="text-lg font-bold text-slate-900">Pengaturan</h1>
+      <div className="flex items-center justify-between gap-2">
+        <h1 className="text-lg font-bold text-slate-900">Pengaturan</h1>
+        {onOpenAnnotations && (
+          <button
+            type="button"
+            onClick={onOpenAnnotations}
+            className="flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700"
+          >
+            <Bookmark className="h-3.5 w-3.5" />
+            Bookmark &amp; Highlight
+          </button>
+        )}
+      </div>
 
       {statusBanner && (
         <div
-          className={`flex items-start justify-between gap-2 rounded-2xl border p-3 text-xs ${
-            statusBanner.type === 'success'
+          role={statusBanner.type === 'error' ? 'alert' : 'status'}
+          className={`flex items-start justify-between gap-2 rounded-2xl border p-3 text-xs ${statusBanner.type === 'success'
               ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
               : 'border-red-200 bg-red-50 text-red-900'
-          }`}
+            }`}
         >
           <div className="flex gap-2">
             {statusBanner.type === 'success' ? (
@@ -354,9 +571,9 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
           onChange={(e) => void handleCityChange(e.target.value)}
           className="w-full rounded-xl border border-slate-300 p-2.5 text-sm"
         >
-          {prefs.city_id === 'GPS-LOCAL' && (
-            <option value="GPS-LOCAL">
-              Lokasi GPS Lokal ({(prefs.lat ?? -6.1783).toFixed(4)}, {(prefs.lng ?? 106.6319).toFixed(4)})
+          {prefs.location_mode === 'gps' && (
+            <option value={prefs.city_id ?? 'GPS-LOCAL'}>
+              Lokasi GPS Lokal ({activeCoords})
             </option>
           )}
           {cities.map((c) => (
@@ -366,16 +583,15 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
           ))}
         </select>
         <p className="text-[11px] text-slate-500">
-          Kemenag RI · Subuh 20° · Isya 18° · Asar Shafi · Koordinat aktif:{' '}
-          {(prefs.lat ?? -6.1783).toFixed(4)}, {(prefs.lng ?? 106.6319).toFixed(4)} ({prefs.timezone}). GPS hanya diproses
-          lokal.
+          Kemenag RI · Subuh 20° · Isya 18° · Asar Shafi · Elevasi: 0 m (default) · Koordinat aktif:{' '}
+          {activeCoords} ({prefs.timezone}). GPS hanya diproses lokal.
         </p>
 
         <div className="pt-1">
           <p className="mb-1.5 text-xs font-semibold text-slate-700">Koreksi Ihtiyat (menit)</p>
           <div className="grid grid-cols-3 gap-2">
             {ADJUSTMENT_FIELDS.map((field) => (
-              <label key={String(field.key)} className="space-y-1 text-[11px] text-slate-600">
+              <label key={field.key} className="space-y-1 text-[11px] text-slate-600">
                 <span>{field.label}</span>
                 <input
                   type="number"
@@ -383,14 +599,8 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
                   max={30}
                   value={adjustmentsDraft[field.key]}
                   onChange={(e) => {
-                    const parsed = Number(e.target.value);
-                    const clamped = Number.isFinite(parsed)
-                      ? Math.max(-30, Math.min(30, Math.trunc(parsed)))
-                      : 0;
-                    setAdjustmentsDraft((prev: PrayerAdjustments) => ({
-                      ...prev,
-                      [field.key]: clamped,
-                    }));
+                    const nextVal = clampInt(e.target.value, -30, 30, 0);
+                    setAdjustmentsDraft((prev) => ({ ...prev, [field.key]: nextVal }));
                   }}
                   className="w-full rounded-lg border border-slate-300 px-2 py-1 text-xs text-slate-900"
                 />
@@ -424,7 +634,7 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
                   key={p.key}
                   type="button"
                   onClick={() =>
-                    void onUpdatePrefs(
+                    void commitPrefs(
                       {
                         ...prefs,
                         adhan_enabled_prayers: togglePrayerInList(
@@ -435,11 +645,10 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
                       true
                     )
                   }
-                  className={`rounded-full border px-3 py-1 text-xs font-medium ${
-                    active
+                  className={`rounded-full border px-3 py-1 text-xs font-medium ${active
                       ? 'border-emerald-700 bg-emerald-700 text-white'
                       : 'border-slate-200 bg-slate-50 text-slate-600'
-                  }`}
+                    }`}
                 >
                   {p.label}
                 </button>
@@ -453,7 +662,7 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
           <select
             value={prefs.adhan_sound}
             onChange={(e) =>
-              void onUpdatePrefs({ ...prefs, adhan_sound: e.target.value as AdhanSound }, true)
+              void commitPrefs({ ...prefs, adhan_sound: e.target.value as AdhanSound }, true)
             }
             className="w-full rounded-xl border border-slate-300 p-2 text-xs"
           >
@@ -461,6 +670,10 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
             <option value="adhan_short">Adzan Singkat</option>
             <option value="silent_vibrate">Getar / Senyap</option>
           </select>
+          <p className="text-[10px] text-slate-500">
+            Pada Android 8+, suara adzan mengikuti channel notifikasi; ubah di Pengaturan Aplikasi
+            bila suara channel sebelumnya sudah terkunci OS.
+          </p>
         </div>
 
         <div className="space-y-2 border-t border-slate-100 pt-3">
@@ -470,7 +683,7 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
               type="checkbox"
               checked={prefs.micro_quiz_enabled}
               onChange={(e) =>
-                void onUpdatePrefs({ ...prefs, micro_quiz_enabled: e.target.checked }, true)
+                void commitPrefs({ ...prefs, micro_quiz_enabled: e.target.checked }, true)
               }
               className="h-4 w-4 accent-emerald-700"
             />
@@ -478,6 +691,29 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
 
           {prefs.micro_quiz_enabled && (
             <>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => void commitPrefs({ ...prefs, micro_quiz_timing: 'before' }, true)}
+                  className={`rounded-lg border py-1.5 text-xs font-semibold ${prefs.micro_quiz_timing === 'before'
+                      ? 'border-emerald-700 bg-emerald-50 text-emerald-800'
+                      : 'border-slate-200 bg-white text-slate-600'
+                    }`}
+                >
+                  Sebelum Adzan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void commitPrefs({ ...prefs, micro_quiz_timing: 'after' }, true)}
+                  className={`rounded-lg border py-1.5 text-xs font-semibold ${prefs.micro_quiz_timing === 'after'
+                      ? 'border-emerald-700 bg-emerald-50 text-emerald-800'
+                      : 'border-slate-200 bg-white text-slate-600'
+                    }`}
+                >
+                  Sesudah Adzan
+                </button>
+              </div>
+
               <div className="flex flex-wrap gap-1.5">
                 {PRAYER_OPTIONS.map((p) => {
                   const active = prefs.micro_quiz_prayers.includes(p.key);
@@ -486,7 +722,7 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
                       key={p.key}
                       type="button"
                       onClick={() =>
-                        void onUpdatePrefs(
+                        void commitPrefs(
                           {
                             ...prefs,
                             micro_quiz_prayers: togglePrayerInList(
@@ -497,31 +733,32 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
                           true
                         )
                       }
-                      className={`rounded-full border px-3 py-1 text-xs font-medium ${
-                        active
+                      className={`rounded-full border px-3 py-1 text-xs font-medium ${active
                           ? 'border-emerald-700 bg-emerald-50 text-emerald-800'
                           : 'border-slate-200 bg-white text-slate-500'
-                      }`}
+                        }`}
                     >
-                      Ba&apos;da {p.label}
+                      {prefs.micro_quiz_timing === 'before' ? 'Qabla' : "Ba'da"} {p.label}
                     </button>
                   );
                 })}
               </div>
 
               <label className="flex items-center justify-between gap-2 text-xs text-slate-600">
-                <span>Jeda setelah adzan (min. 10 menit)</span>
+                <span>
+                  Jeda {prefs.micro_quiz_timing === 'before' ? 'sebelum' : 'sesudah'} adzan (min.
+                  10 menit)
+                </span>
                 <input
                   type="number"
                   min={10}
                   max={120}
-                  value={prefs.micro_quiz_offset_minutes}
-                  onChange={(e) => {
-                    const parsed = Number(e.target.value);
-                    const safe = Number.isFinite(parsed)
-                      ? Math.max(10, Math.min(120, Math.trunc(parsed)))
-                      : 10;
-                    void onUpdatePrefs({ ...prefs, micro_quiz_offset_minutes: safe }, true);
+                  value={offsetDraft}
+                  onChange={(e) => setOffsetDraft(e.target.value)}
+                  onBlur={() => {
+                    const safe = clampInt(offsetDraft, 10, 120, 10);
+                    setOffsetDraft(String(safe));
+                    void commitPrefs({ ...prefs, micro_quiz_offset_minutes: safe }, true);
                   }}
                   className="w-20 rounded-lg border border-slate-300 px-2 py-1 text-right text-xs text-slate-900"
                 />
@@ -554,6 +791,28 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
               {exactAlarmLabel ?? '-'}
             </p>
           )}
+
+          <button
+            type="button"
+            onClick={() => setShowBatteryGuide((v) => !v)}
+            className="flex w-full items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-semibold text-slate-700"
+          >
+            <span>Panduan Autostart &amp; Optimasi Baterai OEM</span>
+            {showBatteryGuide ? (
+              <ChevronUp className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
+            )}
+          </button>
+          {showBatteryGuide && (
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-[11px] text-slate-700">
+              {OEM_BATTERY_GUIDES.map((g) => (
+                <p key={g.brand}>
+                  <span className="font-semibold text-slate-900">{g.brand}:</span> {g.steps}
+                </p>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -571,13 +830,12 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
               type="number"
               min={1}
               max={50}
-              value={prefs.daily_new_limit}
-              onChange={(e) => {
-                const parsed = Number(e.target.value);
-                const safe = Number.isFinite(parsed)
-                  ? Math.max(1, Math.min(50, Math.trunc(parsed)))
-                  : 5;
-                void onUpdatePrefs({ ...prefs, daily_new_limit: safe });
+              value={dailyNewDraft}
+              onChange={(e) => setDailyNewDraft(e.target.value)}
+              onBlur={() => {
+                const safe = clampInt(dailyNewDraft, 1, 50, 5);
+                setDailyNewDraft(String(safe));
+                void commitPrefs({ ...prefs, daily_new_limit: safe });
               }}
               className="w-full rounded-xl border border-slate-300 p-2 text-sm text-slate-900"
             />
@@ -588,13 +846,12 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
               type="number"
               min={1}
               max={50}
-              value={prefs.daily_target_questions}
-              onChange={(e) => {
-                const parsed = Number(e.target.value);
-                const safe = Number.isFinite(parsed)
-                  ? Math.max(1, Math.min(50, Math.trunc(parsed)))
-                  : 5;
-                void onUpdatePrefs({ ...prefs, daily_target_questions: safe });
+              value={dailyTargetDraft}
+              onChange={(e) => setDailyTargetDraft(e.target.value)}
+              onBlur={() => {
+                const safe = clampInt(dailyTargetDraft, 1, 50, 5);
+                setDailyTargetDraft(String(safe));
+                void commitPrefs({ ...prefs, daily_target_questions: safe });
               }}
               className="w-full rounded-xl border border-slate-300 p-2 text-sm text-slate-900"
             />
@@ -602,20 +859,27 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
         </div>
 
         <div>
-          <p className="mb-1.5 text-xs font-medium text-slate-600">Cakupan Juz Hafalan</p>
+          <p className="mb-1.5 text-xs font-medium text-slate-600">
+            Cakupan Juz Hafalan
+            {prefs.hifz_scope.type === 'surah' && (
+              <span className="ml-1 text-[10px] text-amber-700">
+                (Saat ini mode Surat; memilih Juz akan beralih ke mode Juz)
+              </span>
+            )}
+          </p>
           <div className="grid grid-cols-6 gap-1.5">
             {ALL_JUZ.map((juz) => {
-              const selected = prefs.hifz_scope.ids.includes(juz);
+              const selected =
+                prefs.hifz_scope.type === 'juz' && prefs.hifz_scope.ids.includes(juz);
               return (
                 <button
                   key={juz}
                   type="button"
                   onClick={() => void toggleJuzScope(juz)}
-                  className={`rounded-lg border py-1 text-[11px] font-semibold ${
-                    selected
+                  className={`rounded-lg border py-1 text-[11px] font-semibold ${selected
                       ? 'border-emerald-700 bg-emerald-700 text-white'
                       : 'border-slate-200 bg-slate-50 text-slate-600'
-                  }`}
+                    }`}
                 >
                   {juz}
                 </button>
@@ -628,11 +892,10 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
           <button
             type="button"
             onClick={() => void onTogglePause()}
-            className={`flex w-full items-center justify-between rounded-xl border p-3 text-left text-xs ${
-              prefs.is_pause_mode
+            className={`flex w-full items-center justify-between rounded-xl border p-3 text-left text-xs ${prefs.is_pause_mode
                 ? 'border-amber-300 bg-amber-50 text-amber-900'
                 : 'border-slate-200 bg-slate-50 text-slate-800'
-            }`}
+              }`}
           >
             <div>
               <div className="font-semibold">
@@ -664,12 +927,11 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
             <button
               key={t}
               type="button"
-              onClick={() => void onUpdatePrefs({ ...prefs, theme: t })}
-              className={`rounded-xl border py-2 text-xs font-semibold capitalize ${
-                prefs.theme === t
+              onClick={() => void commitPrefs({ ...prefs, theme: t })}
+              className={`rounded-xl border py-2 text-xs font-semibold capitalize ${prefs.theme === t
                   ? 'border-emerald-700 bg-emerald-700 text-white'
                   : 'border-slate-300 bg-slate-50 text-slate-700'
-              }`}
+                }`}
             >
               {t === 'light' ? 'Terang' : t === 'sepia' ? 'Sepia' : 'Gelap'}
             </button>
@@ -702,14 +964,41 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
             const val = e.target.value;
             const nextProvider: AiProvider | null =
               val === 'gemini' || val === 'groq' ? val : null;
-            void onUpdatePrefs({ ...prefs, ai_provider: nextProvider });
+            const nextDefaultModel = nextProvider ? MODEL_SUGGESTIONS[nextProvider][0] : '';
+            setAiModelDraft(nextDefaultModel);
+            void commitPrefs({
+              ...prefs,
+              ai_provider: nextProvider,
+              ai_model: nextDefaultModel || null,
+            });
           }}
           className="w-full rounded-xl border border-slate-300 p-2.5 text-sm"
         >
           <option value="">Nonaktif</option>
-          <option value="gemini">Google Gemini (gemini-3.5-flash-lite)</option>
-          <option value="groq">Groq (openai/gpt-oss-120b)</option>
+          <option value="gemini">Google Gemini API</option>
+          <option value="groq">Groq API</option>
         </select>
+
+        {prefs.ai_provider && (
+          <div className="space-y-1">
+            <label className="text-[11px] font-medium text-slate-600">
+              Model AI (bebas disesuaikan bila penyedia mengganti versi)
+            </label>
+            <input
+              type="text"
+              list={`model-suggestions-${prefs.ai_provider}`}
+              value={aiModelDraft}
+              onChange={(e) => setAiModelDraft(e.target.value)}
+              placeholder={MODEL_SUGGESTIONS[prefs.ai_provider][0]}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900"
+            />
+            <datalist id={`model-suggestions-${prefs.ai_provider}`}>
+              {MODEL_SUGGESTIONS[prefs.ai_provider].map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
+          </div>
+        )}
 
         <div className="flex gap-2">
           <div className="relative flex-1">
@@ -736,7 +1025,7 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
           <button
             type="button"
             disabled={!prefs.ai_provider}
-            onClick={() => void handleSaveApiKey()}
+            onClick={() => void handleSaveAiConfig()}
             className="flex items-center gap-1 rounded-xl bg-emerald-700 px-3 text-xs font-semibold text-white disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" />
@@ -744,9 +1033,21 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
           </button>
         </div>
 
+        {(prefs.ai_api_key || apiKeyDraft) && (
+          <button
+            type="button"
+            onClick={() => void handleClearApiKey()}
+            className="flex w-full items-center justify-center gap-1 rounded-xl border border-red-200 bg-red-50 py-2 text-[11px] font-semibold text-red-700"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Hapus API Key Lokal
+          </button>
+        )}
+
         <p className="text-[11px] leading-relaxed text-slate-500">
-          Disimpan hanya di IndexedDB perangkat dan otomatis dikosongkan (null) saat ekspor cadangan
-          JSON. Hanya dikirim ke endpoint penyedia saat memakai Tanya Kitab.
+          Disimpan hanya di IndexedDB perangkat dan otomatis bernilai null saat ekspor cadangan JSON.
+          Saat memakai Tanya Kitab AI, potongan rujukan lokal dikirim ke endpoint penyedia sesuai
+          kebijakan privasi masing-masing API free tier.
         </p>
       </div>
 
@@ -754,8 +1055,28 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
       <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4">
         <h2 className="text-sm font-semibold text-slate-800">Cadangan Data Lokal (JSON)</h2>
         <p className="text-[11px] text-slate-500">
-          Mencakup preferensi, progres hafalan, log kuis, bookmark, dan highlight.
+          Wajib mencakup preferensi, progres hafalan, log kuis, bookmark, dan highlight.
         </p>
+        <div className="space-y-1.5 text-xs text-slate-700">
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={includeCustomBooks}
+              onChange={(e) => setIncludeCustomBooks(e.target.checked)}
+              className="h-4 w-4 accent-emerald-700"
+            />
+            <span>Sertakan kitab pribadi (is_custom = 1)</span>
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={includeSearchHistory}
+              onChange={(e) => setIncludeSearchHistory(e.target.checked)}
+              className="h-4 w-4 accent-emerald-700"
+            />
+            <span>Sertakan riwayat pencarian</span>
+          </label>
+        </div>
         <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
@@ -778,6 +1099,101 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
         </div>
       </div>
 
+      {/* Manajemen Penyimpanan Lokal */}
+      <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="flex items-center gap-1.5 text-sm font-semibold text-slate-800">
+            <HardDrive className="h-4 w-4 text-emerald-600" />
+            Manajemen Penyimpanan
+          </h2>
+          {storageSummary && (
+            <span className="text-[11px] font-medium text-slate-500">
+              {formatStorageBytes(storageSummary.usageBytes)} /{' '}
+              {formatStorageBytes(storageSummary.quotaBytes)}
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void handleRequestPersist()}
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 py-2 text-xs font-semibold text-emerald-800"
+        >
+          <ShieldCheck className="h-4 w-4" />
+          {storageSummary?.persisted
+            ? 'Penyimpanan Persisten: Aktif'
+            : 'Aktifkan Penyimpanan Persisten'}
+        </button>
+
+        {downloadedBooks.length > 0 && (
+          <div className="space-y-1.5">
+            <p className="text-xs font-medium text-slate-600">Kitab Unduhan Offline</p>
+            {downloadedBooks.map((b) => (
+              <div
+                key={b.book_id}
+                className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="truncate font-semibold text-slate-800">{b.title}</div>
+                  <div className="text-[10px] text-slate-500">
+                    {b.total_pages} hal{b.is_custom === 1 ? ' · Kitab Pribadi' : ''}
+                  </div>
+                </div>
+                {b.is_custom !== 1 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteBook(b.book_id, b.title, b.is_custom)}
+                    className="rounded-lg border border-red-200 bg-white p-1.5 text-red-700"
+                    aria-label={`Hapus unduhan ${b.title}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex gap-2">
+          <select
+            value={audioSurahToClear}
+            onChange={(e) => setAudioSurahToClear(Number(e.target.value))}
+            aria-label="Pilih surat untuk hapus cache audio"
+            className="flex-1 rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs"
+          >
+            {surahs.map((s) => (
+              <option key={s.surah_number} value={s.surah_number}>
+                {s.surah_number}. {s.name_simple}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => void handleClearAudioForSurah()}
+            className="rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700"
+          >
+            Hapus Audio
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => void handleClearSearchHistory()}
+            className="rounded-xl border border-slate-300 bg-slate-50 py-2 text-xs font-semibold text-slate-700"
+          >
+            Hapus Riwayat Cari
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleResetHifzProgress()}
+            className="rounded-xl border border-red-200 bg-red-50 py-2 text-xs font-semibold text-red-700"
+          >
+            Reset Progres
+          </button>
+        </div>
+      </div>
+
       {/* Atribusi Sumber Data & Lisensi */}
       <div className="space-y-1.5 rounded-2xl border border-slate-200 bg-white p-4 text-[11px] leading-relaxed text-slate-600">
         <h2 className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
@@ -789,17 +1205,21 @@ export function Settings({ prefs, onUpdatePrefs, onOpenAdmin, onTogglePause }: S
         <p>• Font: KFGQPC Uthmanic Script HAFS (cadangan: Amiri Quran).</p>
         <p>• Audio: EveryAyah.com / QuranCDN (Mishary Rashid Alafasy).</p>
         <p>• Daftar Kota Offline: GeoNames (CC BY 4.0) &amp; data wilayah Indonesia.</p>
-        <p>• OCR Opsional: Tesseract.js (Apache 2.0).</p>
+        <p>• Kitab Kuning Digital: domain publik / sumber terbuka / impor lokal pengguna.</p>
+        <p>• OCR Opsional: Tesseract.js (Apache 2.0, lazy-loaded di /admin).</p>
+        <p>• LLM BYOK Opsional: Google Gemini / Groq sesuai kebijakan masing-masing penyedia.</p>
       </div>
 
-      <button
-        type="button"
-        onClick={onOpenAdmin}
-        className="flex w-full items-center justify-center gap-2 rounded-2xl border border-slate-300 bg-slate-900 py-3 text-xs font-semibold text-white"
-      >
-        <Database className="h-4 w-4" />
-        Buka /admin (Importer Kitab Lokal)
-      </button>
+      {IS_ADMIN_ENABLED && (
+        <button
+          type="button"
+          onClick={onOpenAdmin}
+          className="flex w-full items-center justify-center gap-2 rounded-2xl border border-slate-300 bg-slate-900 py-3 text-xs font-semibold text-white"
+        >
+          <Database className="h-4 w-4" />
+          Buka /admin (Importer Kitab Lokal)
+        </button>
+      )}
     </div>
   );
 }

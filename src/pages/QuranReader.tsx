@@ -18,16 +18,23 @@ import {
 } from 'lucide-react';
 import { db } from '../db';
 import { useQuran } from '../hooks/useQuran';
-import type { Highlight, HighlightColor } from '../types/annotations';
+import type {
+  Bookmark as BookmarkRecord,
+  Highlight,
+  HighlightColor,
+} from '../types/annotations';
 import type { ReaderTheme } from '../types/preferences';
+import type { Verse } from '../types/quran';
 import { getHeatmapClass } from '../services/srsEngine';
-import { shareQuoteCard } from '../services/shareCard';
+import { formatShareText, shareQuoteCard } from '../services/shareCanvas';
 import { AudioPlayer } from '../components/quran/AudioPlayer';
 import {
   cacheSurahAudio,
   isSurahAudioCached,
   removeSurahAudioCache,
 } from '../services/audioCache';
+import { nowUtcIso } from '../utils/date';
+import { stripAllHtml } from '../utils/sanitize';
 
 interface QuranReaderProps {
   initialSurah?: number;
@@ -45,18 +52,54 @@ const THEME_BG: Record<ReaderTheme, string> = {
   dark: 'bg-slate-950 text-slate-100',
 };
 
-const HIGHLIGHT_CLASSES: Record<HighlightColor, string> = {
-  yellow: 'ring-2 ring-yellow-400 border-yellow-300 bg-yellow-100/90 text-slate-900',
-  green: 'ring-2 ring-emerald-400 border-emerald-300 bg-emerald-100/90 text-slate-900',
-  blue: 'ring-2 ring-sky-400 border-sky-300 bg-sky-100/90 text-slate-900',
-  pink: 'ring-2 ring-pink-400 border-pink-300 bg-pink-100/90 text-slate-900',
+const HIGHLIGHT_RING: Record<HighlightColor, string> = {
+  yellow: 'ring-2 ring-yellow-400',
+  green: 'ring-2 ring-emerald-500',
+  blue: 'ring-2 ring-sky-500',
+  pink: 'ring-2 ring-pink-500',
 };
 
-const COLORS: HighlightColor[] = ['yellow', 'green', 'blue', 'pink'];
+const HIGHLIGHT_TEXT_BG: Record<ReaderTheme, Record<HighlightColor, string>> = {
+  light: {
+    yellow: 'bg-yellow-100/90 text-slate-900',
+    green: 'bg-emerald-100/90 text-slate-900',
+    blue: 'bg-sky-100/90 text-slate-900',
+    pink: 'bg-pink-100/90 text-slate-900',
+  },
+  sepia: {
+    yellow: 'bg-yellow-200/80 text-amber-950',
+    green: 'bg-emerald-200/75 text-amber-950',
+    blue: 'bg-sky-200/75 text-amber-950',
+    pink: 'bg-pink-200/75 text-amber-950',
+  },
+  dark: {
+    yellow: 'bg-yellow-500/20 text-slate-100',
+    green: 'bg-emerald-500/20 text-slate-100',
+    blue: 'bg-sky-500/20 text-slate-100',
+    pink: 'bg-pink-500/20 text-slate-100',
+  },
+};
 
-function openWhatsAppText(title: string, subtitle: string, textArabic: string, translation: string): void {
-  const message = `${title} (${subtitle})\n\n${textArabic}\n\n"${translation}"`;
+const COLORS: readonly HighlightColor[] = ['yellow', 'green', 'blue', 'pink'];
+
+function openWhatsAppText(
+  title: string,
+  subtitle: string,
+  textArabic: string,
+  translation: string,
+): void {
+  const message = formatShareText({
+    textArabic,
+    translationId: translation,
+    referenceLabel: `${title} (${subtitle})`,
+  });
   window.open(`https://wa.me/?text=${encodeURIComponent(message)}`, '_blank', 'noopener,noreferrer');
+}
+
+function sortVerses(list: Verse[]): Verse[] {
+  return [...list].sort(
+    (a, b) => a.surah_number - b.surah_number || a.ayah_number - b.ayah_number,
+  );
 }
 
 export function QuranReader({
@@ -79,7 +122,7 @@ export function QuranReader({
   const [audioCached, setAudioCached] = useState<boolean>(false);
   const [cachingAudio, setCachingAudio] = useState<boolean>(false);
   const [cacheProgress, setCacheProgress] = useState<string | null>(null);
-  const [cacheMessage, setCacheMessage] = useState<string | null>(null);
+  const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState<string>('');
@@ -89,49 +132,64 @@ export function QuranReader({
       setMode('page');
       setPageNumber(initialPage);
       setJumpInput(String(initialPage));
-      setRevealedKeys(new Set());
     } else if (initialSurah) {
       setMode('surah');
       setSelectedSurah(initialSurah);
-      setRevealedKeys(new Set());
     }
+    setRevealedKeys(new Set());
+    setEditingNoteId(null);
+    setNoteDraft('');
   }, [initialSurah, initialPage]);
 
   const { surahs, verses: surahVerses, progressMap } = useQuran(selectedSurah);
 
-  const rawPageVerses =
-    useLiveQuery(() => db.verses.where('page_number').equals(pageNumber).toArray(), [pageNumber]) ??
-    [];
-  const rawJuzVerses =
-    useLiveQuery(() => db.verses.where('juz_number').equals(selectedJuz).toArray(), [selectedJuz]) ??
-    [];
-  const bookmarks =
-    useLiveQuery(() => db.bookmarks.where('target_type').equals('quran').toArray(), []) ?? [];
-  const highlights =
-    useLiveQuery(() => db.highlights.where('target_type').equals('quran').toArray(), []) ?? [];
-
-  const pageVerses = useMemo(
-    () =>
-      [...rawPageVerses].sort(
-        (a, b) => a.surah_number - b.surah_number || a.ayah_number - b.ayah_number
-      ),
-    [rawPageVerses]
+  const rawPageVerses = useLiveQuery(
+    () => db.verses.where('page_number').equals(pageNumber).toArray(),
+    [pageNumber],
+  );
+  const rawJuzVerses = useLiveQuery(
+    () => db.verses.where('juz_number').equals(selectedJuz).toArray(),
+    [selectedJuz],
+  );
+  const rawBookmarks = useLiveQuery(
+    () => db.bookmarks.where('target_type').equals('quran').toArray(),
+    [],
+  );
+  const rawHighlights = useLiveQuery(
+    () => db.highlights.where('target_type').equals('quran').toArray(),
+    [],
   );
 
-  const juzVerses = useMemo(
-    () =>
-      [...rawJuzVerses].sort(
-        (a, b) => a.surah_number - b.surah_number || a.ayah_number - b.ayah_number
-      ),
-    [rawJuzVerses]
-  );
+  const pageVerses = useMemo(() => sortVerses(rawPageVerses ?? []), [rawPageVerses]);
+  const juzVerses = useMemo(() => sortVerses(rawJuzVerses ?? []), [rawJuzVerses]);
 
-  const bookmarkSet = new Set(bookmarks.map((b) => b.id));
-  const highlightMap = new Map<string, Highlight>(highlights.map((h) => [h.id, h]));
-  const surahMap = new Map(surahs.map((s) => [s.surah_number, s]));
+  const bookmarkByTarget = useMemo(() => {
+    const map = new Map<string, BookmarkRecord>();
+    for (const bm of rawBookmarks ?? []) {
+      if (bm.is_deleted === 0) {
+        map.set(bm.target_id, bm);
+      }
+    }
+    return map;
+  }, [rawBookmarks]);
+
+  const highlightByTarget = useMemo(() => {
+    const map = new Map<string, Highlight>();
+    for (const hl of rawHighlights ?? []) {
+      if (hl.is_deleted === 0) {
+        map.set(hl.target_id, hl);
+      }
+    }
+    return map;
+  }, [rawHighlights]);
+
+  const surahMap = useMemo(
+    () => new Map(surahs.map((s) => [s.surah_number, s])),
+    [surahs],
+  );
 
   const verses = mode === 'page' ? pageVerses : mode === 'juz' ? juzVerses : surahVerses;
-  const currentSurah = surahs.find((s) => s.surah_number === selectedSurah);
+  const currentSurah = surahMap.get(selectedSurah);
 
   useEffect(() => {
     if (mode === 'surah' && surahVerses.length > 0) {
@@ -148,7 +206,7 @@ export function QuranReader({
 
   useEffect(() => {
     let cancelled = false;
-    setCacheMessage(null);
+    setNoticeMessage(null);
     if (mode !== 'surah' || surahVerses.length === 0) {
       setAudioCached(false);
       return;
@@ -165,12 +223,12 @@ export function QuranReader({
 
   const handleToggleSurahAudioCache = async () => {
     if (surahVerses.length === 0 || cachingAudio) return;
-    setCacheMessage(null);
+    setNoticeMessage(null);
 
     if (audioCached) {
       await removeSurahAudioCache(surahVerses);
       setAudioCached(false);
-      setCacheMessage('Cache audio surat dihapus.');
+      setNoticeMessage('Cache audio surat dihapus.');
       return;
     }
 
@@ -180,14 +238,14 @@ export function QuranReader({
       const result = await cacheSurahAudio(surahVerses, (done, total) => {
         setCacheProgress(`${done}/${total}`);
       });
-      setAudioCached(result.failed === 0);
-      setCacheMessage(
+      setAudioCached(result.failed === 0 && result.cached > 0);
+      setNoticeMessage(
         result.failed === 0
           ? `${result.cached} audio ayat tersimpan offline.`
-          : `${result.cached} tersimpan, ${result.failed} gagal dimuat.`
+          : `${result.cached} tersimpan, ${result.failed} gagal dimuat.`,
       );
     } catch (err) {
-      setCacheMessage(err instanceof Error ? err.message : 'Gagal menyimpan cache audio.');
+      setNoticeMessage(err instanceof Error ? err.message : 'Gagal menyimpan cache audio.');
     } finally {
       setCachingAudio(false);
       setCacheProgress(null);
@@ -203,79 +261,156 @@ export function QuranReader({
     });
   };
 
-  const toggleBookmark = async (
-    verseKey: string,
-    surahNum: number,
-    pageNum: number,
-    _translation: string
-  ) => {
-    const id = `quran:${verseKey}`;
-    if (bookmarkSet.has(id)) {
-      await db.bookmarks.delete(id);
-    } else {
-      const now = new Date().toISOString();
-      const sName = surahMap.get(surahNum)?.name_simple ?? `Surat ${surahNum}`;
-      await db.bookmarks.put({
-        id,
-        target_type: 'quran',
-        target_id: verseKey,
-        page_number: pageNum,
-        label: `QS. ${sName} (${verseKey})`,
-        is_deleted: 0,
-        deleted_at: null,
-        created_at: now,
-        updated_at: now,
+  const toggleBookmark = async (verseKey: string, surahNum: number, pageNum: number) => {
+    const now = nowUtcIso();
+    const sName = surahMap.get(surahNum)?.name_simple ?? `Surat ${surahNum}`;
+    const label = stripAllHtml(`QS. ${sName} (${verseKey})`);
+
+    const matches = await db.bookmarks
+      .where('target_type')
+      .equals('quran')
+      .filter((b) => b.target_id === verseKey)
+      .toArray();
+
+    const active = matches.filter((b) => b.is_deleted === 0);
+    if (active.length > 0) {
+      await db.transaction('rw', db.bookmarks, async () => {
+        for (const bm of active) {
+          await db.bookmarks.update(bm.id, {
+            is_deleted: 1,
+            deleted_at: now,
+            updated_at: now,
+          });
+        }
       });
+      return;
     }
-  };
 
-  const cycleHighlight = async (
-    verseKey: string,
-    _surahNum: number,
-    pageNum: number,
-    _translation: string
-  ) => {
-    const id = `hl:quran:${verseKey}`;
-    const existing = highlightMap.get(id);
-    const now = new Date().toISOString();
-
-    if (!existing) {
-      await db.highlights.put({
-        id,
-        target_type: 'quran',
-        target_id: verseKey,
+    if (matches.length > 0) {
+      const latest = [...matches].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
+      await db.bookmarks.update(latest.id, {
         page_number: pageNum,
-        start_offset: 0,
-        end_offset: Math.min(80, _translation.length),
-        quote_text: _translation.slice(0, 80),
-        color: 'yellow',
+        label,
         is_deleted: 0,
         deleted_at: null,
-        created_at: now,
         updated_at: now,
       });
       return;
     }
 
-    const nextIdx = COLORS.indexOf(existing.color) + 1;
-    if (nextIdx >= COLORS.length) {
-      await db.highlights.delete(id);
-      if (editingNoteId === id) {
-        setEditingNoteId(null);
-        setNoteDraft('');
+    await db.bookmarks.put({
+      id: `quran:${verseKey}`,
+      target_type: 'quran',
+      target_id: verseKey,
+      page_number: pageNum,
+      label,
+      is_deleted: 0,
+      deleted_at: null,
+      created_at: now,
+      updated_at: now,
+    });
+  };
+
+  const cycleHighlight = async (verseKey: string, pageNum: number, cleanTranslation: string) => {
+    const now = nowUtcIso();
+    const quoteText = cleanTranslation.slice(0, 120);
+
+    const matches = await db.highlights
+      .where('target_type')
+      .equals('quran')
+      .filter((h) => h.target_id === verseKey)
+      .toArray();
+
+    const active = matches
+      .filter((h) => h.is_deleted === 0)
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+
+    if (active.length > 0) {
+      const current = active[0];
+      const nextIdx = COLORS.indexOf(current.color) + 1;
+      if (nextIdx >= COLORS.length) {
+        await db.transaction('rw', db.highlights, async () => {
+          for (const hl of active) {
+            await db.highlights.update(hl.id, {
+              is_deleted: 1,
+              deleted_at: now,
+              updated_at: now,
+            });
+          }
+        });
+        if (editingNoteId === current.id) {
+          setEditingNoteId(null);
+          setNoteDraft('');
+        }
+      } else {
+        await db.highlights.update(current.id, {
+          color: COLORS[nextIdx],
+          updated_at: now,
+        });
       }
-    } else {
-      await db.highlights.put({ ...existing, color: COLORS[nextIdx], updated_at: now });
+      return;
     }
+
+    if (matches.length > 0) {
+      const latest = [...matches].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
+      await db.highlights.update(latest.id, {
+        page_number: pageNum,
+        start_offset: 0,
+        end_offset: quoteText.length,
+        quote_text: quoteText,
+        color: 'yellow',
+        is_deleted: 0,
+        deleted_at: null,
+        updated_at: now,
+      });
+      return;
+    }
+
+    await db.highlights.put({
+      id: `hl:quran:${verseKey}`,
+      target_type: 'quran',
+      target_id: verseKey,
+      page_number: pageNum,
+      start_offset: 0,
+      end_offset: quoteText.length,
+      quote_text: quoteText,
+      color: 'yellow',
+      is_deleted: 0,
+      deleted_at: null,
+      created_at: now,
+      updated_at: now,
+    });
   };
 
   const saveHighlightNote = async (highlightId: string) => {
+    const cleanNote = stripAllHtml(noteDraft);
     await db.highlights.update(highlightId, {
-      note: noteDraft.trim() || undefined,
-      updated_at: new Date().toISOString(),
+      note: cleanNote || undefined,
+      updated_at: nowUtcIso(),
     });
     setEditingNoteId(null);
     setNoteDraft('');
+  };
+
+  const handleShareCard = async (
+    title: string,
+    subtitle: string,
+    textArabic: string,
+    translation: string,
+  ) => {
+    try {
+      const outcome = await shareQuoteCard({
+        title,
+        subtitle,
+        textArabic,
+        translation,
+        theme,
+      });
+      if (outcome === 'downloaded') setNoticeMessage('Kartu kutipan berhasil diunduh.');
+      else if (outcome === 'copied') setNoticeMessage('Teks kutipan disalin ke papan klip.');
+    } catch {
+      setNoticeMessage('Gagal membuat kartu kutipan.');
+    }
   };
 
   const cycleTheme = () => {
@@ -289,6 +424,8 @@ export function QuranReader({
     setPageNumber(clamped);
     setJumpInput(String(clamped));
     setRevealedKeys(new Set());
+    setEditingNoteId(null);
+    setNoteDraft('');
   };
 
   return (
@@ -301,6 +438,8 @@ export function QuranReader({
             setMode('surah');
             setSelectedSurah(Number(e.target.value));
             setRevealedKeys(new Set());
+            setEditingNoteId(null);
+            setNoteDraft('');
           }}
           aria-label="Pilih surat"
           className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-medium text-slate-900"
@@ -318,6 +457,8 @@ export function QuranReader({
             setMode('juz');
             setSelectedJuz(Number(e.target.value));
             setRevealedKeys(new Set());
+            setEditingNoteId(null);
+            setNoteDraft('');
           }}
           aria-label="Pilih juz"
           className="w-24 rounded-xl border border-slate-300 bg-white px-2 py-2 text-xs font-medium text-slate-900"
@@ -356,9 +497,8 @@ export function QuranReader({
         <button
           type="button"
           onClick={() => setIsHifzBlur((b) => !b)}
-          className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
-            isHifzBlur ? 'bg-amber-600 text-white' : 'bg-slate-200 text-slate-800'
-          }`}
+          className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold ${isHifzBlur ? 'bg-amber-600 text-white' : 'bg-slate-200 text-slate-800'
+            }`}
         >
           {isHifzBlur ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
           Hifz
@@ -369,11 +509,10 @@ export function QuranReader({
             type="button"
             disabled={cachingAudio}
             onClick={() => void handleToggleSurahAudioCache()}
-            className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold ${
-              audioCached
+            className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold ${audioCached
                 ? 'border-emerald-300 bg-emerald-100 text-emerald-900'
                 : 'border-current/20'
-            }`}
+              }`}
           >
             {cachingAudio ? (
               <>
@@ -407,7 +546,7 @@ export function QuranReader({
         )}
       </div>
 
-      {cacheMessage && <p className="text-[11px] opacity-80">{cacheMessage}</p>}
+      {noticeMessage && <p className="text-[11px] opacity-80">{noticeMessage}</p>}
 
       {/* Legenda Ringkas Heatmap */}
       <div className="flex flex-wrap items-center gap-2 text-[10px] opacity-80">
@@ -439,15 +578,13 @@ export function QuranReader({
         {verses.map((v, idx) => {
           const prog = progressMap.get(v.verse_key);
           const blurred = isHifzBlur && !revealedKeys.has(v.verse_key);
-          const bmKey = `quran:${v.verse_key}`;
-          const hlId = `hl:quran:${v.verse_key}`;
-          const hl = highlightMap.get(hlId);
+          const bm = bookmarkByTarget.get(v.verse_key);
+          const hl = highlightByTarget.get(v.verse_key);
           const sInfo = surahMap.get(v.surah_number);
           const sName = sInfo?.name_simple ?? `Surat ${v.surah_number}`;
+          const cleanTrans = stripAllHtml(v.translation_id);
           const showInlineSurahHeader =
             mode !== 'surah' && (idx === 0 || verses[idx - 1].surah_number !== v.surah_number);
-
-          const cardTheme = hl ? HIGHLIGHT_CLASSES[hl.color] : getHeatmapClass(prog, theme);
 
           return (
             <div key={v.verse_key} className="space-y-2">
@@ -470,9 +607,8 @@ export function QuranReader({
 
               <div
                 onClick={() => isHifzBlur && toggleReveal(v.verse_key)}
-                className={`rounded-2xl border p-4 transition ${cardTheme} ${
-                  isHifzBlur ? 'cursor-pointer' : ''
-                }`}
+                className={`rounded-2xl border p-4 transition ${getHeatmapClass(prog, theme)} ${hl ? HIGHLIGHT_RING[hl.color] : ''
+                  } ${isHifzBlur ? 'cursor-pointer' : ''}`}
               >
                 <div className="mb-2 flex items-center justify-between gap-2 text-xs opacity-80">
                   <span className="truncate">
@@ -484,35 +620,19 @@ export function QuranReader({
                   >
                     <button
                       type="button"
-                      onClick={() =>
-                        void toggleBookmark(
-                          v.verse_key,
-                          v.surah_number,
-                          v.page_number,
-                          v.translation_id
-                        )
-                      }
-                      aria-label="Bookmark ayat"
+                      onClick={() => void toggleBookmark(v.verse_key, v.surah_number, v.page_number)}
+                      aria-label={bm ? 'Hapus bookmark ayat' : 'Bookmark ayat'}
                     >
                       <Bookmark
-                        className={`h-4 w-4 ${
-                          bookmarkSet.has(bmKey) ? 'fill-emerald-600 text-emerald-600' : ''
-                        }`}
+                        className={`h-4 w-4 ${bm ? 'fill-emerald-600 text-emerald-600' : ''}`}
                       />
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        void cycleHighlight(
-                          v.verse_key,
-                          v.surah_number,
-                          v.page_number,
-                          v.translation_id
-                        )
-                      }
+                      onClick={() => void cycleHighlight(v.verse_key, v.page_number, cleanTrans)}
                       aria-label="Highlight ayat"
                     >
-                      <Highlighter className={`h-4 w-4 ${hl ? 'text-amber-600' : ''}`} />
+                      <Highlighter className={`h-4 w-4 ${hl ? 'text-amber-500' : ''}`} />
                     </button>
                     <button
                       type="button"
@@ -521,7 +641,7 @@ export function QuranReader({
                           `QS. ${sName} : ${v.ayah_number}`,
                           `Hal. ${v.page_number} · Juz ${v.juz_number}`,
                           v.text_uthmani,
-                          v.translation_id
+                          cleanTrans,
                         )
                       }
                       aria-label="Bagikan ke WhatsApp"
@@ -531,12 +651,12 @@ export function QuranReader({
                     <button
                       type="button"
                       onClick={() =>
-                        void shareQuoteCard({
-                          title: `QS. ${sName} : ${v.ayah_number}`,
-                          subtitle: `Hal. ${v.page_number} · Juz ${v.juz_number}`,
-                          textArabic: v.text_uthmani,
-                          translation: v.translation_id,
-                        })
+                        void handleShareCard(
+                          `QS. ${sName} : ${v.ayah_number}`,
+                          `Hal. ${v.page_number} · Juz ${v.juz_number}`,
+                          v.text_uthmani,
+                          cleanTrans,
+                        )
                       }
                       aria-label="Bagikan kartu gambar"
                     >
@@ -549,20 +669,21 @@ export function QuranReader({
                 <p
                   dir="rtl"
                   style={{ fontSize: `${1.5 * fontScale}rem` }}
-                  className={`font-quran text-right leading-[2.2] ${
-                    blurred ? 'select-none blur-md' : ''
-                  }`}
+                  className={`font-quran rounded-lg p-1.5 text-right leading-[2.2] ${hl ? HIGHLIGHT_TEXT_BG[theme][hl.color] : ''
+                    } ${blurred ? 'select-none blur-md' : ''}`}
                 >
                   {v.text_uthmani}
                 </p>
-                <p className="mt-2 text-xs opacity-90">{v.translation_id}</p>
+                <p className={`mt-2 text-xs opacity-90 ${blurred ? 'blur-sm' : ''}`}>
+                  {cleanTrans}
+                </p>
 
                 {hl && (
                   <div
-                    className="mt-2.5 border-t border-black/10 pt-2 text-[11px]"
+                    className="mt-2.5 border-t border-current/15 pt-2 text-[11px]"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    {editingNoteId === hlId ? (
+                    {editingNoteId === hl.id ? (
                       <div className="flex gap-1.5">
                         <input
                           value={noteDraft}
@@ -572,7 +693,7 @@ export function QuranReader({
                         />
                         <button
                           type="button"
-                          onClick={() => void saveHighlightNote(hlId)}
+                          onClick={() => void saveHighlightNote(hl.id)}
                           className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-xs font-semibold text-white"
                         >
                           <Save className="h-3 w-3" />
@@ -582,15 +703,17 @@ export function QuranReader({
                     ) : (
                       <div className="flex items-center justify-between gap-2">
                         <span className="italic opacity-80">
-                          {hl.note ? `Catatan: ${hl.note}` : 'Belum ada catatan highlight.'}
+                          {hl.note
+                            ? `Catatan: ${stripAllHtml(hl.note)}`
+                            : 'Belum ada catatan highlight.'}
                         </span>
                         <button
                           type="button"
                           onClick={() => {
-                            setEditingNoteId(hlId);
+                            setEditingNoteId(hl.id);
                             setNoteDraft(hl.note ?? '');
                           }}
-                          className="inline-flex shrink-0 items-center gap-1 font-semibold text-emerald-800"
+                          className="inline-flex shrink-0 items-center gap-1 font-semibold text-emerald-600"
                         >
                           <Pencil className="h-3 w-3" />
                           {hl.note ? 'Edit' : 'Catatan'}
